@@ -5,3 +5,5 @@ data/**
 .idea/
 crates/*/Cargo.lock
 .DS_Store
+.rust-review-results
+/milestones

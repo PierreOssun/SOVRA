@@ -14,7 +14,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use sovra_eth::{BroadcastError, DecodeError, FinalizeError, PrepareError, PubkeyError};
+use sovra_eth::{BroadcastError, DecodeError, PrepareError, PubkeyError};
 use sovra_mpc::MpcError;
 use sovra_network::TxError;
 use sovra_state::StateError;
@@ -50,9 +50,6 @@ pub enum ApiError {
 
     #[error(transparent)]
     State(#[from] StateError),
-
-    #[error(transparent)]
-    Finalize(#[from] FinalizeError),
 
     /// The stored/agreed pubkey fails point decoding — a broken invariant
     /// (the MPC layer only ever emits valid keys), never a caller mistake.
@@ -107,10 +104,6 @@ impl IntoResponse for ApiError {
                 (StatusCode::FORBIDDEN, "policy denied".to_string())
             }
             ApiError::Mpc(_) => (StatusCode::BAD_GATEWAY, "mpc protocol failed".to_string()),
-            ApiError::Finalize(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "signature verification failed".to_string(),
-            ),
             ApiError::Pubkey(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "active public key is invalid".to_string(),

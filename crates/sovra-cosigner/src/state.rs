@@ -82,6 +82,7 @@ impl CosignerState {
             n: roster.len() as u8,
             threshold: self.threshold,
             roster_hash: alloy_primitives::keccak256(&preimage),
+            ceremony_version: crate::backend::CEREMONY_VERSION,
         })
     }
 }

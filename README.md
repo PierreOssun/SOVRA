@@ -6,7 +6,7 @@
 
 Sovra is a t-of-n MPC signer, deployed as 2-of-3: two active cosigners plus a cold recovery shard. 
 
-The private key never exists in one place, not at generation, not at signing. A Malware, a rogue AI agent, or full penetration of any single machine yields at most one share: never enough to sign. Lose a cosigner and the cold shard restores the quorum.
+The private key never exists in one place, not at generation, not at signing. Malware, a rogue AI agent, or full penetration of any single machine yields at most one share: never enough to sign. Lose a cosigner and the cold shard restores the quorum.
 
 Every component runs on hardware you own. No SaaS, no vendor lock-in.
 
@@ -51,7 +51,7 @@ External actors (calls to the public API, and the Sepolia RPC node) are not comp
 
 ### 1.2 DKG workflow
 
-A one-time ceremony. The Orchestrator triggers DKG on all n cosigners (all must be online). Then the cosigners run the DKLs23 DKG rounds directly P2P and each persists its own share.
+A one-time ceremony. The Orchestrator triggers DKG on all n cosigners (all must be online). Then the cosigners exchange the DKLs23 DKG rounds with each other — signed and sealed per recipient, relayed through the Orchestrator's hub, which cannot read or forge them — and each persists its own share.
 
 The derived address is reported back and independently verified by the operator.
 
@@ -61,7 +61,7 @@ The derived address is reported back and independently verified by the operator.
 
 The runtime path. The client calls the Orchestrator (sovra-api) to prepare and sign. Then the Orchestrator selects t ready cosigners (config preference order, cold party last) and triggers signing on exactly those.
 
-The cosigners run the DKLs23 rounds directly P2P and return the final signature.
+The cosigners exchange the DKLs23 rounds through the same relay and return the final signature.
 
 The Orchestrator assembles and verifies the signature, then broadcasts to Sepolia.
 
@@ -71,12 +71,14 @@ The Orchestrator assembles and verifies the signature, then broadcasts to Sepoli
 
 ## 2. Public HTTP API
 
-Three transaction-lifecycle endpoints (`prepare`, `sign`, `broadcast`), plus operator endpoints for DKG.
+Three transaction-lifecycle endpoints (`prepare`, `sign`, `broadcast`), plus operator endpoints for DKG and shard rotation.
 
 ### `POST /v1/prepare`
 
 Build an unsigned transaction from intent (legacy, EIP-2930, or EIP-1559 — default).
-Request: `{ to, value, data? }` (`data` defaults to `0x`).
+Request: `{ to?, value, data?, tx_type?, access_list?, network? }` — `data` defaults
+to `0x`; `tx_type` is `"legacy"`, `"eip2930"` or `"eip1559"`; omitting `to` requests
+contract creation (denied by the shipped policies).
 `from` is always the active DKG address (`409` if DKG has not run).
 
 Response: `{ from, unsigned_transaction, tx_digest }`.
@@ -84,35 +86,43 @@ Response: `{ from, unsigned_transaction, tx_digest }`.
 ### `POST /v1/dkg`
 
 Operator endpoint. Runs the one-time DKG ceremony, persists one shard per party,
-and returns the derived signer address.
-Response: `{ address }`. A second call returns `409` — no key rotation in the PoC.
+and returns the wallet's public key and its derived address.
+Response: `{ public_key, addresses: { ethereum } }`. A second call returns `409` —
+the key itself never rotates in the PoC.
 
 ### `GET /v1/dkg`
 
-Returns the active signer address (`{ address }`, or `404` if DKG has not run),
+Returns the active key (same body as above, or `404` if DKG has not run),
 so the operator can independently verify the derived address.
+
+### `POST /v1/recover`
+
+Operator endpoint. Re-randomizes every shard under the same key and address
+(proactive refresh). All n cosigners must be online and hold a shard — it does
+**not** rebuild a lost one (see the recovery runbook in `RUN.md`).
 
 ### `POST /v1/sign`
 
 Execute signing across the selected t cosigners over the supplied unsigned transaction.
-Request: `{ unsigned_transaction }` — the `0x02…`-prefixed bytes from `prepare`
+Request: `{ unsigned_transaction }` — the bytes from `prepare`.
 
 Response: `{ network, signed_transaction, signatures: [{ r, s, y_parity }], signer_address, tx_digest }`.
 
 ### `POST /v1/broadcast`
 
 Submit the signed transaction to Sepolia and wait up to 30 seconds for a receipt.
-Request: `{ signed_transaction }` — the `0x02…`-prefixed bytes from `sign`. The
+Request: `{ signed_transaction }` — the bytes from `sign`. The
 signer is recovered from the bytes and must match the active DKG address.
 
-Response: `200 { tx_hash, status: "confirmed", block_number, gas_used, execution_success }`
+Response: `200 { tx_hash, status: "confirmed", block_number, gas_used, execution_success }`,
+or `202 { tx_hash, status: "pending" }` if the node accepted it but it was not mined in time.
 
 ---
 
 ## Goal of this repository:
 
 - DKG (Distributed Key Generation) sets up 3 shards (2-of-3) - DKLs23 DKG
-- Take a tx hash to sign a Sepolia transaction - DKLs23 rounds
+- Sign a Sepolia transaction from its unsigned bytes - DKLs23 rounds
 - Broadcast it – using a public RPC
 - Be verifiable on Etherscan
 - Shards on different machines: one on an always-on cloud box, one on a raspberry pi, and the cold recovery shard on your own machine beside the orchestrator

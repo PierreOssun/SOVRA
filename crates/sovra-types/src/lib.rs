@@ -101,7 +101,7 @@ pub struct EcdsaParts {
     pub y_parity: bool,
 }
 
-/// Stable identifier for a provisioned signer (a cosigner pair).
+/// Stable identifier for a provisioned signer (one DKG generation).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SignerId(pub String);
 

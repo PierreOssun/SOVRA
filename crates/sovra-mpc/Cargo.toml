@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 sovra-types = { workspace = true }
 alloy-primitives = { workspace = true }
-k256 = { workspace = true }
 thiserror = { workspace = true }
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }

@@ -14,18 +14,22 @@ alloy-primitives = { workspace = true }
 ed25519-dalek = { workspace = true }
 futures-util = { workspace = true }
 rand = { workspace = true }
-# Pinned exact: the 0.14-rc RustCrypto generation underneath is still moving.
-dkls23-secp256k1 = "=0.5.1"
-# The 0.14-rc k256/elliptic-curve dkls23-core 0.5.1 is built against —
+# Pinned exact: this is the signing protocol itself, so every bump is a
+# reviewed change. Never go below 0.5.2 — earlier releases (all yanked) derive
+# the base-OT point with a publicly known discrete log, which reveals the
+# receiver's choice bits to its peer. Ceremonies (dkg, refresh) do not
+# interoperate across that boundary: upgrade every cosigner together.
+dkls23-secp256k1 = "=0.5.2"
+# Not used directly: dkls23-secp256k1 only asks for "^0.5.2" of the crate that
+# actually holds the protocol, so the exact pin has to be repeated here.
+dkls23-core = "=0.5.2"
+# The k256/elliptic-curve generation dkls23-core is built against —
 # deliberately NOT the workspace k256 (0.13, pinned by alloy); the two
 # generations never share a type, everything crossing this crate's boundary
-# is SEC1/raw bytes. `=` because rc-series releases break each other: the
-# resolver otherwise walks to 0.14 finals that dkls23-core cannot compile
-# against. The remaining rc pins (rustcrypto-ff/-group, sha2 0.11, hmac,
-# ripemd, sha3) live in Cargo.lock via `cargo update --precise` — do not run
-# a bare `cargo update` on this workspace.
-k256 = "=0.14.0-rc.7"
-elliptic-curve = { version = "=0.14.0-rc.30", features = ["sec1"] }
+# is SEC1/raw bytes. Their exact versions live in Cargo.lock: do not run a
+# bare `cargo update` on this workspace, update one crate at a time.
+k256 = "0.14"
+elliptic-curve = { version = "0.14.1", features = ["sec1"] }
 # Shard body and round-payload serialization (0xCarbon's structs are serde);
 # crate-local on purpose — the workspace's canonical wire format (the
 # envelope) stays hand-encoded.
@@ -36,3 +40,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[package.metadata.cargo-machete]
+ignored = ["dkls23-core"] # version pin only, see above

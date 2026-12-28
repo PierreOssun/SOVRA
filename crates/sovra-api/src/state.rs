@@ -71,6 +71,7 @@ impl<B: MpcBackend> AppState<B> {
         }
     }
 }
+
 pub struct SignerCell {
     /// Cheap-read state. Guards are held only for short synchronous
     /// sections — never across an .await.

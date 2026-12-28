@@ -434,10 +434,6 @@ async fn split_flow_2of3() {
     assert!(matches!(err, RecoverError::Transport { .. }));
 }
 
-/// M10 gate: full-stack recovery re-share with a cold, SEALED cloud shard.
-/// One narrative flow: dkg-3 (cosigner2's store is XChaCha-sealed) → sign →
-/// party 1's host is destroyed → rebuilt with a NEW identity → rosters
-/// updated everywhere (config + restart, played by respawning) → startup
 /// The recovery model end-to-end: 2 active shards + 1 sleeping. Proactive
 /// refresh (POST /v1/recover) rotates every shard under the SAME address; a
 /// LOST shard is not healed — signing falls back to the surviving subset

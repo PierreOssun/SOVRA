@@ -1,5 +1,5 @@
-//! HTTP handlers for the public API (`/v1/dkg`, `/v1/prepare`, `/v1/sign`,
-//! `/v1/broadcast`), their request/response DTOs, and the OpenAPI doc
+//! HTTP handlers for the public API (`/v1/dkg`, `/v1/recover`, `/v1/prepare`,
+//! `/v1/sign`, `/v1/broadcast`), their request/response DTOs, and the OpenAPI doc
 //! ([`ApiDoc`]).
 //!
 //! Why generic over `B: MpcBackend`: handlers never name a concrete backend,
@@ -141,6 +141,7 @@ pub async fn dkg_get<B: MpcBackend + Send + Sync + 'static>(
     let public_key = active.ok_or(ApiError::DkgNotFound)?;
     DkgResponse::new(public_key).map(Json)
 }
+
 #[utoipa::path(post, path = "/v1/sign", request_body = SignRequest)]
 pub async fn sign<B: MpcBackend + Send + Sync + 'static>(
     State(state): State<AppState<B>>,

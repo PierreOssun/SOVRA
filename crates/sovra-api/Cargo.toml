@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 config = "0.15"
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }
 sovra-ipc = { workspace = true }
 sovra-eth = { workspace = true, features = ["rpc"] }
 sovra-network = { workspace = true }

@@ -32,6 +32,24 @@ impl Default for TracingConfig {
     }
 }
 
+/// Render an error with its causes for the operator. Display alone hides them
+/// for some libraries (reqwest says "builder error" and keeps the reason in
+/// `source()`), while our own errors often already embed the source — so a
+/// cause is appended only when the text doesn't contain it yet.
+pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !msg.contains(&text) {
+            msg.push_str(": ");
+            msg.push_str(&text);
+        }
+        source = cause.source();
+    }
+    msg
+}
+
 pub fn init_tracing(config: TracingConfig) -> TracingGuard {
     // Wrap a stdout in a non-blocking writer.
     let (non_blocking, guard) = tracing_appender::non_blocking(std::io::stdout());

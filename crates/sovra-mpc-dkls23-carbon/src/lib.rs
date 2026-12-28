@@ -76,6 +76,12 @@ pub(crate) fn map_abort(op: u8, abort: Abort) -> MpcError {
     }
 }
 
+/// Bump whenever a library or codec change stops parties on the old and new
+/// build from completing a ceremony together, so the DKG/refresh pre-flight
+/// can name the mismatch instead of failing mid-protocol.
+/// 1 = dkls23 0.5.2 (new base-OT point). Builds before it report 0.
+pub const CEREMONY_VERSION: u8 = 1;
+
 /// The 0xCarbon-backed [`PartyRunner`]. Stateless: every ceremony's inputs
 /// arrive via [`PartyContext`] and the shard bytes.
 #[derive(Clone, Copy, Default)]

@@ -2,8 +2,18 @@
 //! so buffered logs flush on exit), then hand off to
 //! [`sovra_cosigner::run::run`]. Everything testable lives in the library.
 
+use std::process::ExitCode;
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     let _guard = sovra_observability::init_tracing(Default::default());
-    sovra_cosigner::run::run().await
+    match sovra_cosigner::run::run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        // Display, not the Debug dump a returned `Err` would print: the
+        // startup errors carry operator remedies that only Display renders.
+        Err(e) => {
+            eprintln!("Error: {}", sovra_observability::error_chain(e.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
 }

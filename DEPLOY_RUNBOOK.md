@@ -79,7 +79,7 @@ sign, send each `*.cert.pem` back (also public), alongside `ca.cert.pem`:
 
 ```bash
 sovra certs sign cosigner1.csr.pem
-# → prints "signing request: CN sovra-cosigner1, SANs [127.0.0.1, localhost, 100.x.y.z]"
+# → prints "signing request: CN sovra-cosigner-1, SANs [127.0.0.1, localhost, 100.x.y.z]"
 #   — eyeball the CN and SAN before it signs.
 ```
 
@@ -89,8 +89,8 @@ names anything missing.
 
 Shard sealing is ON by default: `sovra init` seeded `certs/sealN.key`, and
 every shard is XChaCha20-Poly1305 sealed at rest from the first DKG (it must
-exist before then — sealing can't be added to an existing plaintext shard
-without a refresh ceremony; `sovra check` verifies it). Keep the seal key
+exist before then — a sealed store refuses an existing plaintext shard;
+`sovra check` verifies the key is there). Keep the seal key
 out of the same backup as `data/`, or the seal adds nothing.
 
 ## 3. Bring the fleet up (bootstrap mode)
@@ -105,8 +105,8 @@ sovra up
 
 First boot is **bootstrap mode** (no roster yet): the cosigner serves
 `GET /identity` and 409s everything else. That is correct at this stage. The
-Mac's `sovra-api` container will restart-loop until the whole fleet is up —
-also correct; it goes quiet once §5 completes.
+Mac's `sovra-api` container restart-loops until at least two cosigners answer
+it — also correct.
 
 Policies: `sovra init` seeded `config/policyN.toml` for this party —
 **review and edit it** (allowed recipients, value cap); the grammar is
@@ -198,15 +198,15 @@ there: release binary, or the image:
 alias sovra-cli='docker run --rm --network host ghcr.io/pierreossun/sovra-cli:latest'
 ```
 
+(An alias is invisible to `xargs`, so the steps below use shell variables.)
+
 **Happy path** — the shipped policies allow only the burn address, ≤ 1 ETH,
 chain 11155111:
 
 ```bash
-sovra-cli prepare --to 0x000000000000000000000000000000000000dEaD --value 100000000000000 \
-  | jq -r .unsigned_transaction \
-  | xargs -I{} sovra-cli sign --tx {} \
-  | jq -r .signed_transaction \
-  | xargs -I{} sovra-cli broadcast --tx {}
+UNSIGNED=$(sovra-cli prepare --to 0x000000000000000000000000000000000000dEaD --value 100000000000000 | jq -r .unsigned_transaction)
+SIGNED=$(sovra-cli sign --tx "$UNSIGNED" | jq -r .signed_transaction)
+sovra-cli broadcast --tx "$SIGNED"
 ```
 
 Worth showing side by side:
@@ -222,9 +222,8 @@ Worth showing side by side:
 and the veto is attributed per party:
 
 ```bash
-sovra-cli prepare --to 0x000000000000000000000000000000000000dEaD --value 0 --data 0xdeadbeef \
-  | jq -r .unsigned_transaction \
-  | xargs -I{} sovra-cli sign --tx {}
+UNSIGNED=$(sovra-cli prepare --to 0x000000000000000000000000000000000000dEaD --value 0 --data 0xdeadbeef | jq -r .unsigned_transaction)
+sovra-cli sign --tx "$UNSIGNED"
 # → 403 { "error": "policy denied", "vetoes": [ { "party": 0, ... }, { "party": 1, ... } ] }
 ```
 
@@ -241,16 +240,41 @@ A *lost* Pi shard is not healed in place: keep signing on {0, 2}, then
 migrate — `sovra down && rm -rf data/store` on every party, fresh DKG, move
 funds (see `RUN.md`, "Recovery runbook").
 
-## 8. Troubleshooting
+## 8. Upgrading
+
+Upgrade **all three** cosigners together: signing tolerates a mixed fleet for a
+while, but DKG and refresh do not.
+
+1. `sovra down && sovra up` on every host (the Mac's cosigner 2 included). `up`
+   pulls the image named by `SOVRA_TAG`, so raise the tag first if you pinned
+   one.
+2. On the Mac, `sovra check` — every party must show "reachable (mTLS)".
+3. If the release notes ask for a refresh, run it with all three online:
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:3000/v1/recover   # public_key must not change
+   ```
+
+4. Re-take the sleeping shard's offline backup (§6) — the refresh made the old
+   one useless — then `sovra sleep`.
+
+**Coming from a release built on `dkls23` 0.5.1 or older, the refresh is
+required.** Those versions had a flaw in the setup phase that let one cosigner
+learn secret bits of another. Upgrading fixes new ceremonies, but existing
+shards keep the old setup until they are refreshed. If you suspect any
+cosigner was ever compromised, a refresh is not enough: run a fresh DKG and
+move the funds (`RUN.md`, "Recovery runbook").
+
+## 9. Troubleshooting
 
 | Symptom | Cause → fix |
 |---|---|
 | `sovra check` fails | Read the ✗ lines — each names its remedy |
 | TLS hostname/`NotValidForName` errors | Dialed IP missing from the peer leaf's SANs → `MY_TS_IP` wrong in `.env` at csr time → re-enroll that leaf (§2; delete the stale `.csr/.key` pair first) |
-| api container restart-loops | A configured cosigner unreachable — expected until the whole fleet is up; if it persists, `sovra check` on the Mac names the dead party |
-| `dkg`/`sign` return 409 "roster" | `SOVRA_PARTICIPANTS` missing or differing on some host → §5, byte-identical everywhere, `sovra start` |
+| api container restart-loops | Fewer than two cosigners reachable — expected until the fleet is up; `sovra check` on the Mac names the dead party. If `sovra logs api` instead reports a missing quorum or different keys, follow that message — never wipe a store before every party is online |
+| `dkg` returns `502 mpc protocol failed` or `500 cosigner cross-check failed` | Often `SOVRA_PARTICIPANTS` missing (502) or differing (500) on some host → §5, byte-identical everywhere, `sovra start`. The 500 also means cosigners on different releases → §8. `sovra logs api` has the exact reason |
 | Cosigner unhealthy after `sovra start` | Own key not at index `party_id` in the roster — `sovra start` prints the boot self-check error from the logs |
-| `prepare` → `502 rpc enrichment failed` | Unfunded signer (non-zero value), or flaky public RPC → fund the address; set a dedicated `SOVRA_RPC_URL` in cloud's `.env` |
+| `prepare` → `502 rpc enrichment failed` | Unfunded signer (non-zero value), or flaky public RPC → fund the address; set a dedicated `SOVRA_RPC_URL` in the Mac's `.env` |
 | `broadcast` → `202 pending` | Not an error — check the tx hash on Etherscan |
 | Host reboot, nothing signs | `restart: unless-stopped` brings the containers back; `sovra check` on the Mac to confirm the fleet, then sign |
 

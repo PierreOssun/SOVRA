@@ -107,8 +107,8 @@ cmd_init() {
       echo "seeded config/policy$pn.toml — REVIEW IT: it is this party's signing policy"
     fi
     # Shards are sealed at rest by default; the key must exist BEFORE the
-    # first DKG (sealing can't be added to an existing plaintext shard
-    # without a refresh ceremony). Keep it OUT of the data/ backup.
+    # first DKG (a sealed store refuses an existing plaintext shard). Keep it
+    # OUT of the data/ backup.
     if [ ! -f "certs/seal$pn.key" ]; then
       od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "certs/seal$pn.key"
       chmod 600 "certs/seal$pn.key"
@@ -262,7 +262,7 @@ cmd_roster() {
   load_env
   [ "$ROLE" = mac ] || die "'sovra roster' runs on the mac (it holds every party's URL)"
   local keys="" i=0
-  for ip in "${CLOUD_TS_IP:?CLOUD_TS_IP unset in .env}" "${PI_TS_IP:?PI_TS_IP unset in .env}" "$MAC_TS_IP"; do
+  for ip in "${CLOUD_TS_IP:?CLOUD_TS_IP unset in .env}" "${PI_TS_IP:?PI_TS_IP unset in .env}" "${MAC_TS_IP:?MAC_TS_IP unset in .env}"; do
     key=$(mcurl "https://$ip:$((4100 + i))/identity" -m 5 \
       | sed 's/.*"verifying_key":"\([^"]*\)".*/\1/') \
       || die "party $i at $ip did not answer /identity — is it 'sovra up'?"
@@ -276,7 +276,8 @@ cmd_roster() {
 cmd_dkg() {
   load_env
   [ "$ROLE" = mac ] || die "'sovra dkg' runs on the mac"
-  curl -fsS -X POST http://127.0.0.1:3000/v1/dkg
+  # --fail-with-body, not -f: the API names what went wrong in the body.
+  curl --fail-with-body -sS -X POST http://127.0.0.1:3000/v1/dkg
   echo
 }
 

@@ -13,6 +13,21 @@ ignore = [
   # Forced by dkls23-core's serde feature (its message codec); our shard codec
   # reuses it rather than adding a second format. Revisit if dkls23 migrates.
   "RUSTSEC-2025-0141",
+  # crypto-bigint 0.5 - timing variability on SECRET integers. That generation
+  # is only reached through alloy's k256 0.13, which here derives addresses and
+  # recovers signers — public data; the MPC backend signs on k256 0.14 /
+  # crypto-bigint >= 0.7.9, which is fixed. No 0.5.x fix exists. Remove once
+  # alloy moves to k256 0.14, and never sign with the workspace k256.
+  "RUSTSEC-2026-0387",
+  # curve25519-dalek - wrong results on the AVX-512 backend. Fixed for us by
+  # 4.1.4, which backports the patch (see its changelog, issue #934); the
+  # advisory only lists >= 5.1.0. Never let the lockfile go below 4.1.4.
+  "RUSTSEC-2026-0620",
+  # lru - unsound only if a cached key or value panics while being dropped.
+  # Reached through alloy-provider, whose entries are plain chain data (hashes,
+  # block numbers, blocks). Newer alloy releases use a fixed lru: drop this then.
+  # cargo-deny >= 0.19 no longer reports it for transitive crates; older does.
+  "RUSTSEC-2026-0253",
 ]
 
 [licenses]

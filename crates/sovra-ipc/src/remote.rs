@@ -58,8 +58,8 @@ pub struct RemoteBackend {
 
 impl MpcBackend for RemoteBackend {
     async fn dkg(&self) -> Result<PubkeySec1, MpcError> {
-        // Pre-flight: a mismatched roster otherwise fails as an opaque MPC
-        // timeout (wrong vks change MsgId routing) — catch it as config.
+        // Pre-flight: a mismatched roster otherwise fails mid-ceremony as an
+        // envelope authentication error — catch it as config.
         self.preflight_roster().await?;
         let req = StartDkgRequest {
             instance: B256::from(rand::random::<[u8; 32]>()),
@@ -176,7 +176,7 @@ impl RemoteBackend {
 
     /// `GET /roster` on all n: every party must be reachable (DKG needs all
     /// of them) and report the same (n, threshold, roster_hash), which must
-    /// also match this process's own config.
+    /// also match this process's own config, and the same ceremony version.
     async fn preflight_roster(&self) -> Result<(), MpcError> {
         let probes = self
             .cosigners
@@ -207,6 +207,13 @@ impl RemoteBackend {
         }
         let (first_party, first_info) = infos[0];
         for (party, info) in &infos[1..] {
+            if info.ceremony_version != first_info.ceremony_version {
+                return Err(MpcError::PartyMismatch(format!(
+                    "cosigner{first_party} runs ceremony version {}, cosigner{party} runs {} \
+                     — upgrade every cosigner to the same release before dkg or refresh",
+                    first_info.ceremony_version, info.ceremony_version
+                )));
+            }
             if *info != first_info {
                 return Err(MpcError::PartyMismatch(format!(
                     "roster mismatch: cosigner{first_party} reports {first_info:?}, \

@@ -84,14 +84,15 @@ chars (`openssl rand -hex 32 > certs/seal2.key`) and the party's `shard.bin`
 is XChaCha20-Poly1305-sealed on disk — recommended for any shard that leaves
 your desk (the cloud party, the Pi). Fail-closed on a bad key file, and a
 sealed store never falls back to plaintext. Enable it **before** the first
-DKG; to enable it on an existing plaintext shard, restart that party with
-`seal_key_path` set and run the proactive refresh above — the re-randomized
-shard is written sealed. The key file is the at-rest boundary: keep it OUT
-of the same backup as the shard, or the seal adds nothing.
+DKG: with `seal_key_path` set, an existing plaintext shard is refused (even by
+the refresh above, which has to read it first), so sealing a wallet that
+already exists means a migration to a fresh DKG. The key file is the at-rest
+boundary: keep it OUT of the same backup as the shard, or the seal adds
+nothing.
 
 ### TLS material (`certs/`)
 
-Every internal socket (cosigner control APIs :4100/:4101, relay hub :3100) is
+Every internal socket (cosigner control APIs :4100–:4102, relay hub :3100) is
 **mTLS-only**: servers require a leaf signed by the project CA, clients pin that
 CA and present their own leaf. A process without its material refuses to start,
 so hand-running any binary needs one prior:
@@ -129,8 +130,8 @@ with `sovra-cli` from another terminal (all commands default to
 # Show the active signer address (independently verify the DKG output)
 curl -s http://127.0.0.1:3000/v1/dkg
 
-# Build an unsigned tx from intent (from = the DKG key's Ethereum address);
-# tx_type: "legacy" | "eip2930" | "eip1559" (default).
+# Build an unsigned EIP-1559 tx from intent (from = the DKG key's Ethereum
+# address); the other tx types are only reachable through the HTTP API.
 # --value 0 works on a freshly created (unfunded) signer — see the funding note below.
 cargo run -p sovra-cli -- prepare \
   --to 0x000000000000000000000000000000000000dEaD \
@@ -189,10 +190,12 @@ note that under t-of-n the effective policy is what any t parties jointly
 allow, so **all three files (including the cold party's) must carry the same
 baseline**; a permissive recovery shard would weaken the whole scheme.
 
-All keys are required: `allowed_chain_ids`, `allowed_recipients` (addresses,
+These keys are required: `allowed_chain_ids`, `allowed_recipients` (addresses,
 `["*"]` = any, `[]` = deny all), `max_value_wei` (**decimal string** — a TOML
 integer caps at ~9.2 ETH), `allow_calldata`. The shipped samples allow only
-the demo burn address on Sepolia, up to 1 ETH, no calldata.
+the demo burn address on Sepolia, up to 1 ETH, no calldata. One key is optional:
+`allow_contract_creation` (absent = `false`); creation also needs
+`allow_calldata = true`, since the init code travels in `data`.
 
 Deny demo — the sample policy refuses calldata, so signing the `--data`
 example above 403s with both vetoes attributed:
@@ -263,10 +266,11 @@ Runs all unit tests across the workspace. Does not require a network connection.
 cargo ci-check
 ```
 
-Runs the same checks as the `Build Check` GitHub workflow, in sequence, stopping
-at the first failure (`&&` semantics): `cargo fmt --all --check`,
-`taplo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, and `cargo deny check`. Green locally means CI passes.
+Runs the same checks as the `Build Check` GitHub workflow (minus its release
+build), in sequence, stopping at the first failure (`&&` semantics):
+`cargo fmt --all --check`, `taplo fmt --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test` (with
+`sovra-api` run serially, as in CI), and `cargo deny check`.
 
 Needs `taplo-cli` and `cargo-deny` installed (the command prints the exact
 `cargo install` line if one is missing). Works from any directory in the repo.
@@ -279,12 +283,12 @@ Integration tests hit a live Sepolia RPC and are gated behind `#[ignore]`.
 
 Using the default public RPC from `config/sepolia.toml`:
 ```bash
-cargo test -p sovra-eth -- --ignored
+cargo test -p sovra-api --test sepolia_prepare -- --ignored
 ```
 
 Using your own RPC endpoint:
 ```bash
-SEPOLIA_RPC_URL=https://your-node.example.com cargo test -p sovra-eth -- --ignored
+SEPOLIA_RPC_URL=https://your-node.example.com cargo test -p sovra-api --test sepolia_prepare -- --ignored
 ```
 
 ---
@@ -312,6 +316,10 @@ SOVRA_LOG_JSON=1 RUST_LOG=info SOVRA_BIND_ADDR=0.0.0.0:3000 ./target/release/sov
 | `SOVRA_LOG_JSON`  | unset                                          | Set to any value to enable JSON logs |
 | `SOVRA_RPC_URL`   | value from `config/sepolia.toml`               | Ethereum RPC endpoint              |
 | `SOVRA_BIND_ADDR` | `127.0.0.1:3000`                               | TCP address the API listens on     |
+| `SOVRA_CONFIG`    | `config/sepolia`                               | Orchestrator config file (must exist if set) |
+| `SOVRA_RELAY_BIND` | value from `config/sepolia.toml`              | Address the mTLS relay hub listens on |
+| `SOVRA_COSIGNER_URLS` | `[[cosigners]]` in `config/sepolia.toml`   | `<party_id>=<https url>,...` in signing preference order |
+| `SOVRA_THRESHOLD` | value from `config/sepolia.toml`               | t in t-of-n                        |
 | `SOVRA_TLS_CA_PATH` / `_CERT_PATH` / `_KEY_PATH` | values from `config/sepolia.toml` | Orchestrator mTLS material (the deployment knob) |
 | `SOVRA_COSIGNER_TLS_CA_PATH` / `_CERT_PATH` / `_KEY_PATH` | values from `config/cosigner{0,1,2}.toml` | Cosigner mTLS material |
-| `SOVRA_COSIGNER_PARTICIPANTS` | values from `config/cosigner{0,1,2}.toml` | Comma-separated hex roster (all parties' verifying keys, id order) — how xtask injects it |
+| `SOVRA_COSIGNER_PARTICIPANTS` | unset (bootstrap mode) | Comma-separated hex roster (all parties' verifying keys, id order) — how xtask injects it |

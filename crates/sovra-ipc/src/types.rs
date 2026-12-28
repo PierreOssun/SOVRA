@@ -1,8 +1,7 @@
-//! Crate error type. Deliberately coarse: two variants — WebSocket connect
-//! failure (relay plane) and HTTP failure (control plane) — because callers
-//! only propagate or log these; nothing branches on finer detail. The `Http`
-//! payload is a plain string for the same reason (revisit when policy
-//! rejections need structured surfacing). MPC-operation errors are *not*
+//! Crate error type. Deliberately coarse — relay connect, control-plane HTTP,
+//! cosigner-set config, TLS — because callers only propagate or log these;
+//! nothing branches on finer detail, which is also why the `Http` payload is
+//! a plain string. MPC-operation errors are *not*
 //! here — `RemoteBackend` reports those through `sovra_mpc::MpcError`, the
 //! trait's own error type.
 

@@ -82,13 +82,11 @@ impl Config {
             .try_deserialize()?;
 
         // Empty-as-unset, matching the layered source's ignore_empty: an
-        // unfilled `.env` line must not shadow the file. (Nested if, not a
-        // let-chain: those need 1.88 and the workspace pledges MSRV 1.85.)
-        #[allow(clippy::collapsible_if)]
-        if let Ok(urls) = std::env::var("SOVRA_COSIGNER_URLS") {
-            if !urls.trim().is_empty() {
-                config.cosigners = parse_cosigner_urls(&urls).map_err(ConfigError::Message)?;
-            }
+        // unfilled `.env` line must not shadow the file.
+        if let Ok(urls) = std::env::var("SOVRA_COSIGNER_URLS")
+            && !urls.trim().is_empty()
+        {
+            config.cosigners = parse_cosigner_urls(&urls).map_err(ConfigError::Message)?;
         }
         if config.cosigners.is_empty() {
             return Err(ConfigError::Message(

@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn compress_pk_yields_canonical_sec1() {
-        use elliptic_curve::group::prime::PrimeCurveAffine;
+        use elliptic_curve::group::CurveAffine;
         let pk = (k256::AffinePoint::generator() * k256::Scalar::from(7u64)).to_affine();
         let sec1 = compress_pk(&pk);
         assert!(matches!(sec1.as_bytes()[0], 0x02 | 0x03));

@@ -4,8 +4,9 @@
 //! handlers use `?`, and one `IntoResponse` impl decides status codes.
 //! Semantics matter to the orchestrator: 409 = precondition/concurrency
 //! (busy, shard state, unpinned peer — retryable after operator action),
-//! 422 = the request body is not a well-formed unsigned EIP-1559 tx (this
-//! cosigner refuses to sign what it cannot decode), 502 = the MPC run itself
+//! 422 = the request body is not a well-formed unsigned tx of a supported
+//! type (this cosigner refuses to sign what it cannot decode), 403 = policy
+//! veto, 404 = no shard yet (`/signer`, `/pubkey`), 502 = the MPC run itself
 //! failed or timed out (relay, protocol, peer absent), 500 = local
 //! storage/identity is broken. Storage detail is logged, not returned.
 //! Pattern: error facade at the HTTP boundary.

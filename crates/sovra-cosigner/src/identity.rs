@@ -1,5 +1,5 @@
-//! Process identity: the ed25519 key a cosigner uses to authenticate inside
-//! the DKLs23 setup messages (the peer pins the matching verifying key).
+//! Process identity: the ed25519 key a cosigner signs its relay envelopes with
+//! (every peer pins the matching verifying key).
 //!
 //! Why load-or-generate with a refuse-to-regenerate guard: the peer's config
 //! pins this key, so silently minting a new one on a corrupt/truncated file
@@ -19,7 +19,7 @@ use crate::errors::CosignerError;
 const IDENTITY_FILE: &str = "identity.key";
 
 /// Stable process identity: 32 raw bytes at `data_dir/identity.key`.
-/// First run generates and persists (0600, atomic); later runs load the same key
+/// First run generates and persists (0600, atomic); later runs load the same key:
 /// the verifying key the peer has pinned must never change behind its back.
 pub fn load_or_generate(data_dir: &Path) -> Result<SigningKey, CosignerError> {
     let path = data_dir.join(IDENTITY_FILE);

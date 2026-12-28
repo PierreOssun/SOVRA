@@ -15,8 +15,10 @@ WORKDIR /src
 # nightly feature, and the image's pinned stable keeps builds reproducible.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-# --locked: the committed lockfile carries the RustCrypto rc pins the MPC
-# backend depends on — a resolver re-run inside the build would break it.
+# --locked: ship exactly the dependency versions that were reviewed and
+# tested — never let the build re-resolve them. AWS_LC_SYS_USE_SYSTEM=0 for
+# the same reason: aws-lc-sys would otherwise link any AWS-LC it finds installed.
+ENV AWS_LC_SYS_USE_SYSTEM=0
 # Cache mounts don't persist into layers, so binaries move to /out in-RUN.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

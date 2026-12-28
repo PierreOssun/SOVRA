@@ -3,9 +3,8 @@
 //! `<root>/<signer_id>/`.
 //!
 //! Why this shape: metadata is plaintext JSON because the public key is
-//! public;
-//! shard bytes route through the [`ShardSealer`] seam (identity `Passthrough`
-//! today, encryption later) so at-rest protection can change without touching
+//! public; shard bytes route through the [`ShardSealer`] seam ([`Passthrough`]
+//! or [`XChaChaSealer`]) so at-rest protection can change without touching
 //! callers. All writes are atomic (temp file + rename) with 0600/0700 modes,
 //! and metadata is written before the shard — which is why `load_active`
 //! treats metadata-without-shard as a distinct `PartialState` error instead
@@ -18,7 +17,10 @@
 mod tests;
 mod types;
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use sovra_types::{KeyShare, PubkeySec1, SignerId, SignerMetadata};
 pub use types::*;
@@ -27,8 +29,8 @@ const METADATA_FILE: &str = "metadata.json";
 const SHARD_FILE: &str = "shard.bin";
 
 /// One party's on-disk store: exactly one shard per signer, plus metadata.
-/// Now: The in-process PoC runs two of these (one root per party);
-// TODO real cosigner need to point to its store at its own local directory.
+/// Each cosigner opens its own under `data_dir`; the in-process test backend
+/// opens one root per party.
 pub struct SignerStore {
     root: PathBuf,
     sealer: Box<dyn ShardSealer>,
@@ -75,12 +77,13 @@ impl SignerStore {
         let meta_bytes = serde_json::to_vec_pretty(meta)?;
         write_atomic(&dir.join(METADATA_FILE), &meta_bytes)?;
 
-        // Shard: routed through the sealer (Passthrough = identity in M2).
+        // Shard: routed through the sealer (Passthrough = plaintext).
         let sealed = self.sealer.seal(shard.as_bytes())?;
         write_atomic(&dir.join(SHARD_FILE), &sealed)?;
 
         Ok(())
     }
+
     /// Load this party's shard for a signer.
     pub fn load_shard(&self, id: &SignerId) -> Result<KeyShare, StateError> {
         let path = self.signer_dir(id)?.join(SHARD_FILE);
@@ -182,8 +185,23 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StateEr
         ".tmp-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("f")
     ));
-    std::fs::write(&tmp, bytes).at(&tmp)?;
-    // perms before rename, so a secret file is never briefly world-readable
+    // Restrictive from creation and again before any byte is written (a stale
+    // temp file keeps its old mode), so a secret is never world-readable.
+    let mut file = create_with_mode(&tmp, mode).at(&tmp)?;
     set_mode(&tmp, mode)?;
+    file.write_all(bytes).at(&tmp)?;
+    // Without this a power loss can persist the rename but not the bytes,
+    // replacing a good shard with an empty file.
+    file.sync_all().at(&tmp)?;
     std::fs::rename(&tmp, path).at(path)
+}
+
+fn create_with_mode(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(path)
 }

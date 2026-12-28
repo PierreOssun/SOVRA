@@ -22,7 +22,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 axum-server = { workspace = true }
 
 [features]

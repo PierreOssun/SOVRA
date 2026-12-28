@@ -1,13 +1,13 @@
 //! xtask — one-command local launcher (the cargo-xtask pattern). `cargo xtask up`
 //! seeds each cosigner's identity and the TLS material (project CA + one leaf
-//! per process) on first run (loads them after), spawns the orchestrator + two
-//! cosigners wired together in a 3-pane tmux window, then runs the one-time DKG
+//! per process) on first run (loads them after), spawns the orchestrator + three
+//! cosigners wired together in a 4-pane tmux window, then runs the one-time DKG
 //! so the system is immediately sign-ready. `cargo xtask down` tears the
 //! session down; `cargo xtask certs` provisions the TLS material standalone.
 //!
 //! Why a Rust crate instead of a shell script: the pairing bootstrap must generate
-//! ed25519 identities and pin each peer's verifying key *before* any process starts
-//! — a cosigner only mints its key on startup, yet its peer must already know it.
+//! ed25519 identities and pin every party's verifying key *before* any process starts
+//! — a cosigner only mints its key on startup, yet its peers must already know it.
 //! xtask reuses the cosigner's own `identity::load_or_generate` and `config::Config`
 //! loader, so the on-disk key format and the data/bind locations have exactly one
 //! definition each.
@@ -35,7 +35,7 @@ const CONFIGS: [&str; 3] = [
     "config/cosigner2.toml",
 ];
 /// Readiness bound per waited-on process. Generous on purpose: a first run
-/// compiles three heavy binaries serialized on cargo's build lock, which can
+/// compiles two heavy binaries serialized on cargo's build lock, which can
 /// take several minutes on a cold target dir.
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -48,7 +48,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Seed/load storage, spawn the 3-process system in tmux, provision DKG, attach.
+    /// Seed/load storage, spawn the 4-process system in tmux, provision DKG, attach.
     Up,
     /// Kill the tmux session.
     Down,
@@ -88,7 +88,7 @@ fn up() -> Result<(), Box<dyn Error>> {
     // 1. Load the same configs the cosigners will read and seed-or-load each
     //    identity with the cosigner's own load_or_generate — the TOML files and
     //    the cosigner crate stay the single source of truth for paths, ports,
-    //    and the on-disk key format. Knowing both verifying keys before any
+    //    and the on-disk key format. Knowing every verifying key before any
     //    process starts is what dissolves the pairing chicken-and-egg.
     let mut parties: Vec<(CosignerConfig, String)> = Vec::with_capacity(CONFIGS.len());
     for cfg in load_cosigner_configs(&root)? {
@@ -140,7 +140,7 @@ fn up() -> Result<(), Box<dyn Error>> {
         send(pane, &cmd)?;
     }
 
-    // 4. Gate the orchestrator on both cosigners answering /health. sovra-api's
+    // 4. Gate the orchestrator on every cosigner answering /health. sovra-api's
     //    startup recovery hard-exits after ~10s of unreachable cosigners, and
     //    cargo's build lock makes pane start order nondeterministic — send order
     //    guarantees nothing about bind order.
@@ -194,6 +194,8 @@ fn down() -> Result<(), Box<dyn Error>> {
 /// (The CI-only `cargo build --release` job is omitted: `clippy --all-targets`
 /// already compiles the whole workspace with warnings denied.)
 fn ci() -> Result<(), Box<dyn Error>> {
+    // sovra-api runs serially, as in CI: its split_flow tests starve each
+    // other past the ceremony ttl when run in parallel on few cores.
     // (binary, args, install hint shown if the binary is missing)
     const STEPS: &[(&str, &[&str], &str)] = &[
         ("cargo", &["fmt", "--all", "--check"], ""),
@@ -214,7 +216,16 @@ fn ci() -> Result<(), Box<dyn Error>> {
             ],
             "",
         ),
-        ("cargo", &["test", "--workspace"], ""),
+        (
+            "cargo",
+            &["test", "--workspace", "--exclude", "sovra-api"],
+            "",
+        ),
+        (
+            "cargo",
+            &["test", "-p", "sovra-api", "--", "--test-threads=1"],
+            "",
+        ),
         (
             "cargo",
             &["deny", "check"],
@@ -348,13 +359,13 @@ fn wait_for(
     }
 }
 
-/// Pull `address` out of a `/v1/dkg` JSON body (`{ "address": "0x.." }`),
-/// falling back to the raw body so an unexpected shape still surfaces something.
+/// Pull the Ethereum address out of a `/v1/dkg` JSON body
+/// (`{ "public_key": "0x..", "addresses": { "ethereum": "0x.." } }`), falling back to the raw body so an unexpected shape still surfaces something.
 fn address_of(resp: reqwest::blocking::Response) -> Result<String, Box<dyn Error>> {
     let body = resp.text()?;
     let addr = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
-        .and_then(|v| v.get("address").and_then(|a| a.as_str()).map(str::to_owned))
+        .and_then(|v| v["addresses"]["ethereum"].as_str().map(str::to_owned))
         .unwrap_or(body);
     Ok(addr)
 }

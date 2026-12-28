@@ -1,6 +1,6 @@
 //! Control-plane wire types (HTTP/JSON bodies) shared by orchestrator and
 //! cosigner, plus the correlation-id plumbing that threads one request id
-//! through all three processes' logs.
+//! through every process's logs.
 //!
 //! Why mirror DTOs instead of reusing domain types: [`SignParts`] duplicates
 //! `sovra_mpc::EcdsaParts` (bridged by `From` both ways) so the wire contract
@@ -36,7 +36,6 @@ pub struct StartSignRequest {
     pub unsigned_transaction: Bytes,
     /// The signing subset: global party ids, strictly ascending (canonical
     /// order — every selected party must derive the identical subset vector).
-    /// Each cosigner derives its own subset index from its position here.
     pub participants: Vec<u8>,
 }
 
@@ -70,6 +69,11 @@ pub struct RosterInfo {
     pub n: u8,
     pub threshold: u8,
     pub roster_hash: B256,
+    /// Wire generation of the MPC ceremonies this party runs; parties on
+    /// different ones cannot complete a dkg or refresh together. Cosigners
+    /// that predate the field report nothing, which reads as 0.
+    #[serde(default)]
+    pub ceremony_version: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

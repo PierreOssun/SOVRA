@@ -15,16 +15,18 @@ preference order — it never learns MPC identities.
 |---|---|
 | `sovra-api` (bin) | Orchestrator: public API, hosts the relay hub, finalizes txs |
 | `sovra-cosigner` (bin) | One MPC party: identity, key shard, runs its protocol half |
-| `sovra-cli` (bin) | `dkg` / `prepare` / `sign` over HTTP; no state, no deps on other crates |
+| `sovra-cli` (bin) | `dkg` / `prepare` / `sign` / `broadcast` over HTTP, plus local `certs` and `identity` provisioning |
 | `sovra-ipc` | Transport: WS relay plane + HTTP control plane |
-| `sovra-mpc` | The `MpcBackend` trait seam |
-| `sovra-mpc-dkls23-silence` | DKLs23 implementation (Silence Labs `sl-dkls23`) |
-| `sovra-eth` | EIP-1559 prepare / encode / finalize; no key material. RPC stack behind the default-on `rpc` feature — cosigners build the lean core only |
+| `sovra-mpc` | The `MpcBackend` / `PartyRunner` trait seams, the signed + sealed relay envelope, the round driver |
+| `sovra-mpc-dkls23-carbon` | DKLs23 implementation (0xCarbon `dkls23-secp256k1`) |
+| `sovra-network` | The `Network` trait: decode / validate / digests / policy view / finalize per chain |
+| `sovra-eth` | Legacy / EIP-2930 / EIP-1559 prepare / encode / finalize / broadcast; no key material. RPC stack behind the default-on `rpc` feature — cosigners build the lean core only |
 | `sovra-policy` | Pure per-cosigner signing policy: decoded tx view in, verdict out; no I/O |
-| `sovra-state` | Per-party shard + metadata store on disk |
+| `sovra-state` | Per-party shard + metadata store on disk, optional sealing |
+| `sovra-certs` | Project CA, leaf minting, CSR enrollment; never linked into the server binaries |
 | `sovra-types` | Shared plain types |
 | `sovra-observability` | Tracing setup |
-| `xtask` | Dev orchestration: `cargo xtask up/down/reset`; not shipped |
+| `xtask` | Dev orchestration: `cargo xtask up/down/certs/ci`; not shipped |
 
 ## 2. Crate layering
 
@@ -66,19 +68,21 @@ planes are **mTLS against the project CA** (`certs/`, seeded by `cargo xtask
 certs`); the CLI-facing :3000 is plaintext loopback by decision — the custody
 boundary is the cosigner, not the orchestrator. Beyond the diagrams below,
 cosigners also expose `GET /identity`, `GET /health`, `GET /roster` (DKG
-pre-flight), `GET /pubkey` and `POST /refresh` (the M10 recovery re-share
-ceremony), and the api exposes `GET /v1/dkg` (active signer address) and
-`POST /v1/recover` (operator-triggered re-share: rebuilds a lost party's
-shard at the same address and invalidates the whole previous generation;
-requires all n online, like DKG).
+pre-flight), `GET /pubkey` and `POST /refresh` (the proactive
+refresh ceremony), and the api exposes `GET /v1/dkg` (active key) and
+`POST /v1/recover` (operator-triggered refresh: re-randomizes every shard at
+the same address and invalidates the whole previous generation; requires all
+n online *and holding a shard* — a lost shard is a migration, see `RUN.md`).
 
 ```mermaid
 graph LR
     CLI[sovra-cli] -->|HTTP :3000 plaintext loopback| API["sovra-api<br/>+ relay hub :3100"]
     API -->|control, mTLS| C0["cosigner 0<br/>:4100 + shard"]
     API -->|control, mTLS| C1["cosigner 1<br/>:4101 + shard"]
+    API -->|control, mTLS| C2["cosigner 2 (cold)<br/>:4102 + shard"]
     C0 <-.->|WS relay, mTLS| API
     C1 <-.->|WS relay, mTLS| API
+    C2 <-.->|WS relay, mTLS| API
     API -->|JSON-RPC| RPC[(Ethereum RPC)]
 ```
 
@@ -88,15 +92,15 @@ graph LR
 sequenceDiagram
     participant CLI as sovra-cli
     participant API as sovra-api
-    participant COS as cosigners (both)
+    participant COS as cosigners (all n)
 
     CLI->>API: POST /v1/dkg
     API->>COS: POST /dkg {instance} — parallel
     Note over COS: dial hub, run keygen rounds<br/>(60s TTL)
     COS->>COS: persist shard + metadata
-    COS-->>API: address
-    API->>API: both addresses must match
-    API-->>CLI: {address}
+    COS-->>API: public key
+    API->>API: all public keys must match
+    API-->>CLI: {public_key, addresses}
 ```
 
 ## 5. Sign
@@ -105,7 +109,7 @@ sequenceDiagram
 sequenceDiagram
     participant CLI as sovra-cli
     participant API as sovra-api
-    participant COS as cosigners (both)
+    participant COS as cosigners (selected t)
 
     CLI->>API: POST /v1/prepare → unsigned tx
     Note over API: fills nonce / gas via live RPC
@@ -132,7 +136,8 @@ the cold party's) must carry the same baseline.
 
 - **Startup recovery**: api probes every cosigner's `GET /signer`; needs at
   least t reachable (the cold party may be down) and all reachable parties in
-  agreement — all 404 → fresh, same address → active, any disagreement →
+  agreement — all 404 → fresh; t or more shards on the same key → active
+  (reachable parties without a shard are only warned about); anything else →
   refuses to start.
 - **One MPC op at a time**: api and cosigners `try_lock`; busy = 409, never
   queued. Sign is idempotent per digest (in-memory cache).
@@ -151,7 +156,7 @@ the cold party's) must carry the same baseline.
   (`http`/`ws`) for internal peers → refused as config errors. The ed25519
   party keys keep authenticating the cosigners *inside* the MPC; mTLS
   authenticates the transport and the requester — complementary layers.
-- **Key material**: only the two shards, one per cosigner, useless alone. The
+- **Key material**: only the n shards, one per cosigner, useless alone. The
   api, CLI, and hub never see keys; the hub shuttles opaque frames only.
 
 ## 7. Design rationale (why `sovra-ipc` looks like this)
@@ -172,7 +177,7 @@ The choices, condensed:
    Revisit if the surface grows.
 3. **The relay hub lives in the api and is dumb.** A fourth process is more
    ops for zero gain: the relay is untrusted by design. Authentication lives
-   in the MPC setup messages (pinned ed25519 keys); compromising the hub
+   in the signed, sealed envelopes (pinned ed25519 keys); compromising the hub
    yields denial of service, never a signature. It still requires client
    certs (M8): server-only TLS would be cryptographically sufficient, but
    the cert requirement closes the last unauthenticated port — a certless
@@ -182,7 +187,7 @@ The choices, condensed:
 4. **Transport hides behind `MpcBackend`.** Handlers call `backend.sign()`;
    tests inject the in-process backend, production injects `RemoteBackend`.
    This seam pinned the HTTP contract in tests before the split existed.
-5. **Paranoid orchestration.** Both cosigners get every command and must
+5. **Paranoid orchestration.** Every asked cosigner gets the same command and must
    independently agree (`PartyMismatch` otherwise). Layered timeouts (60s MPC
    run < 90s HTTP) mean a live run is never cut from outside, but a dead peer
    can't wedge anyone — the 60s timeout is also what frees the op lock.

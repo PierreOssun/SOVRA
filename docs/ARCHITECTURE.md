@@ -19,7 +19,7 @@ External actors (calls to the public API, and the Sepolia RPC node) are not comp
 
 ### 1.2 DKG workflow
 
-A one-time ceremony. The Orchestrator triggers DKG on all n cosigners (all must be online). Then the cosigners run the DKLs23 DKG rounds directly P2P and each persists its own share.    
+A one-time ceremony. The Orchestrator triggers DKG on all n cosigners (all must be online). Then the cosigners exchange the DKLs23 DKG rounds with each other — signed and sealed per recipient, relayed through the Orchestrator's hub, which cannot read or forge them — and each persists its own share.    
 
 The derived address is reported back and independently verified by the operator.    
 
@@ -29,7 +29,7 @@ The derived address is reported back and independently verified by the operator.
 
 The runtime path. The client calls the Orchestrator to prepare and sign. Then the Orchestrator selects t ready cosigners (preference order, cold party last) and triggers signing on exactly those.    
 
-The cosigners run the DKLs23 rounds directly P2P and return the final signature.    
+The cosigners exchange the DKLs23 rounds through the same relay and return the final signature.    
 
 The Orchestrator assembles and verifies the signature, then broadcasts to Sepolia.
 
@@ -39,7 +39,7 @@ The Orchestrator assembles and verifies the signature, then broadcasts to Sepoli
 
 ## 2. Public HTTP API
 
-Three transaction-lifecycle endpoints (`prepare`, `sign`, `broadcast`), plus operator endpoints for DKG.
+Three transaction-lifecycle endpoints (`prepare`, `sign`, `broadcast`), plus operator endpoints for DKG (`/v1/dkg`) and shard rotation (`/v1/recover`).
 
 ### `POST /v1/prepare`
 
@@ -58,24 +58,27 @@ Submit the signed transaction to Sepolia and wait up to 30 seconds for a receipt
 ## 3. Workspace structure
 
 ```
-sovra-mpc-poc/
+sovra/
 ├── crates/
 │   ├── sovra-api/           # Orchestrator (API Host) binary
 │   ├── sovra-cosigner/      # Cosigner binary (one process per party)
 │   ├── sovra-cli/           # Operator CLI (talks to Orchestrator only)
-│   ├── sovra-types/         # Shared identifiers, session states, errors
+│   ├── sovra-types/         # Shared plain types (keys, shares, network id)
 │   ├── sovra-ipc/           # HTTP/JSON control + WS relay, mTLS transport
-│   ├── sovra-mpc/           # MpcBackend trait (chain-neutral seam)
-│   ├── sovra-mpc-dkls23-silence/  # Silence Labs DKLs23 adapter
+│   ├── sovra-mpc/           # MPC traits, relay envelope, round driver
+│   ├── sovra-mpc-dkls23-carbon/  # 0xCarbon DKLs23 adapter
 │   ├── sovra-network/       # Network trait + tagged TxView/TxError
 │   ├── sovra-eth/           # Ethereum impl: tx prep, encoding, finalize, broadcast
-│   ├── sovra-state/         # Filesystem repositories
-│   └── sovra-observability/ # Structured logging
+│   ├── sovra-policy/        # Per-cosigner signing policy
+│   ├── sovra-state/         # Shard store (sealing, atomic writes)
+│   ├── sovra-certs/         # Project CA, leaves, CSR enrollment
+│   ├── sovra-observability/ # Structured logging
+│   └── xtask/               # Dev orchestration (cargo xtask ...)
 ├── config/
+├── deploy/      # sovra launcher + compose files
 ├── data/        # Runtime state. Gitignored.
 ├── certs/       # Local mTLS certs. Gitignored.
-├── docs/
-└── scripts/
+└── docs/
 ```
 
 ## 4. Adding a network

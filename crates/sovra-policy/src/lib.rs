@@ -6,8 +6,8 @@
 //! matches on it exhaustively, so a new network cannot slip past policy —
 //! it fails to compile until this crate decides its rules.
 //!
-//! The grammar is fail-closed at every edge: every field is required and a
-//! misspelled key refuses to parse (`deny_unknown_fields`), an empty
+//! The grammar is fail-closed at every edge: every field is required (except
+//! `allow_contract_creation`, whose absence means deny) and a misspelled key refuses to parse (`deny_unknown_fields`), an empty
 //! recipient list denies everyone, and only an explicit `"*"` opens a
 //! dimension. `max_value_wei` is a decimal *string* — a TOML integer is i64
 //! and would silently cap a ceiling at ~9.2 ETH in wei.
@@ -73,7 +73,7 @@ impl<'de> Deserialize<'de> for Recipients {
 }
 
 /// One cosigner's local signing policy, deserialized from its TOML file.
-/// The two cosigners' policies may legitimately differ — heterogeneous
+/// The cosigners' policies may legitimately differ — heterogeneous
 /// policy mirroring heterogeneous trust is the point of enforcing at each
 /// shard.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

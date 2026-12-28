@@ -100,12 +100,13 @@ pub(crate) fn route_zero_mul(
         .collect()
 }
 
-/// The inverse of [`route_zero_mul`]: flatten every peer's payload.
+/// One party's round-3 payload: `(zeros, muls)`.
 pub(crate) type ZeroMul = (
     Vec<TransmitInitZeroSharePhase3to4>,
     Vec<TransmitInitMulPhase3to4<Curve>>,
 );
 
+/// The inverse of [`route_zero_mul`]: flatten every peer's payload.
 pub(crate) fn gather_zero_mul(
     p2p: &BTreeMap<u8, Vec<u8>>,
     what: &str,

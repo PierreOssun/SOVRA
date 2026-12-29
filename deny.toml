@@ -10,8 +10,9 @@ ignore = [
   "RUSTSEC-2024-0436", # paste - no longer maintained
   "RUSTSEC-2026-0173", # proc-macro-error2 - unmaintained
   # bincode 1.x - unmaintained (team ceased development), not a vulnerability.
-  # Forced by dkls23-core's serde feature (its message codec); our shard codec
-  # reuses it rather than adding a second format. Revisit if dkls23 migrates.
+  # Ours alone since dkls23 0.6 moved to postcard: it encodes the shard body and
+  # the round payloads. Replacing it changes the on-disk shard format, so it
+  # needs a shard version bump and a migration.
   "RUSTSEC-2025-0141",
   # crypto-bigint 0.5 - timing variability on SECRET integers. That generation
   # is only reached through alloy's k256 0.13, which here derives addresses and

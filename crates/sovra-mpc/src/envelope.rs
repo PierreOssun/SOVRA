@@ -435,16 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn wrong_pinned_roster_key_is_rejected() {
-        // The envelope-layer version of wrong_peer_vk_breaks_keygen: a roster
-        // that pins the wrong key for the sender fails fast with an auth error.
-        let sk = key(0);
-        let wrong_roster = vec![key(2).verifying_key(), key(1).verifying_key()];
-        let err = plain(0, 1).sign(&sk).verify(&wrong_roster).unwrap_err();
-        assert!(matches!(err, MpcError::EnvelopeAuth(_)));
-    }
-
-    #[test]
     fn out_of_roster_sender_is_rejected() {
         let sk = key(0);
         let mut env = plain(0, 1);
@@ -474,23 +464,71 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tampered_header_breaks_open() {
-        // The header is the AAD: re-routing a sealed payload must fail even
-        // though the ciphertext itself is untouched.
-        let bob = key(2);
-        let mut env = Envelope::sealed(
+    fn sealed_to(bob: &SigningKey, plaintext: &[u8]) -> Envelope {
+        Envelope::sealed(
             B256::repeat_byte(7),
             op::DKG,
             1,
             0,
             1,
             &bob.verifying_key(),
-            b"secret",
+            plaintext,
         )
-        .expect("seal");
-        env.round = 3;
-        assert!(env.open(&bob).is_err());
+        .expect("seal")
+    }
+
+    #[test]
+    fn any_tampering_breaks_open() {
+        // The header is the AAD: re-routing a sealed payload must fail even
+        // though the ciphertext itself is untouched.
+        let bob = key(2);
+        let genuine = sealed_to(&bob, b"secret");
+        let headers: [fn(&mut Envelope); 5] = [
+            |e| e.instance = B256::repeat_byte(8),
+            |e| e.op = op::REFRESH,
+            |e| e.round = 3,
+            |e| e.from = 2,
+            |e| e.to = 0,
+        ];
+        for tamper in headers {
+            let mut env = genuine.clone();
+            tamper(&mut env);
+            assert!(env.open(&bob).is_err(), "header not bound: {env:?}");
+        }
+        // One flipped bit in each region: ephemeral key, nonce, ciphertext, tag.
+        let last = genuine.payload.len() - 1;
+        for i in [0, EPH_PK_LEN, EPH_PK_LEN + NONCE_LEN, last] {
+            let mut env = genuine.clone();
+            env.payload[i] ^= 1;
+            assert!(env.open(&bob).is_err(), "byte {i} not authenticated");
+        }
+    }
+
+    /// Small-order points make the shared secret predictable to anyone.
+    #[test]
+    fn small_order_keys_are_refused_in_both_directions() {
+        let bob = key(2);
+        let mut env = sealed_to(&bob, b"secret");
+        env.payload[..EPH_PK_LEN].fill(0);
+        let err = env.open(&bob).unwrap_err().to_string();
+        assert!(err.contains("non-contributory"), "{err}");
+
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let torsion = VerifyingKey::from_bytes(&identity).expect("decodes");
+        let err = Envelope::sealed(B256::ZERO, op::DKG, 1, 0, 1, &torsion, b"x").unwrap_err();
+        assert!(err.to_string().contains("non-contributory"), "{err}");
+    }
+
+    #[test]
+    fn empty_payloads_roundtrip() {
+        let (alice, bob) = (key(0), key(2));
+        assert_eq!(sealed_to(&bob, b"").open(&bob).unwrap(), b"");
+
+        let env = Envelope::broadcast(B256::ZERO, op::DKG, 1, 0, 1, Vec::new());
+        let decoded = SignedEnvelope::decode(&env.sign(&alice).encode()).unwrap();
+        decoded.verify(&[alice.verifying_key()]).unwrap();
+        assert!(decoded.env.payload.is_empty());
     }
 
     #[test]

@@ -187,3 +187,85 @@ async fn foreign_ca_leaf_is_refused() {
         WsEnvelopeRelay::connect(&url, foreign.ws_client_config().unwrap(), INSTANCE, 0).await;
     assert!(refused.is_err(), "expected handshake refusal");
 }
+
+/// Two sockets draining one mailbox would split a ceremony's mail, so the
+/// late claimer is disconnected and the first one keeps receiving.
+#[tokio::test]
+async fn a_second_claim_is_closed_without_disturbing_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let tls = materials(dir.path());
+    let url = format!(
+        "{}/env",
+        start_hub(tls.clone(), Duration::from_secs(120)).await
+    );
+    let cfg = tls.ws_client_config().unwrap();
+    let join = |party| WsEnvelopeRelay::connect(&url, cfg.clone(), INSTANCE, party);
+
+    let mut a = join(0).await.unwrap();
+    let mut b = join(1).await.unwrap();
+    // A delivered message proves the hub has processed b's join.
+    a.send(signed(0, 1, 1)).await.unwrap();
+    assert_eq!(b.recv().await.unwrap().env.round, 1);
+
+    let mut thief = join(1).await.unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), thief.recv()).await;
+    assert!(refused.expect("closed, not left hanging").is_err());
+
+    a.send(signed(0, 1, 2)).await.unwrap();
+    assert_eq!(b.recv().await.unwrap().env.round, 2);
+}
+
+#[tokio::test]
+async fn junk_frames_close_an_unjoined_socket_but_not_a_joined_one() {
+    use futures_util::{SinkExt, StreamExt};
+    use sovra_ipc::hub::Join;
+    use tokio_tungstenite::{Connector, tungstenite::Message};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tls = materials(dir.path());
+    let url = format!(
+        "{}/env",
+        start_hub(tls.clone(), Duration::from_secs(120)).await
+    );
+    let cfg = tls.ws_client_config().unwrap();
+    let dial = || async {
+        let connector = Connector::Rustls(cfg.clone());
+        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            url.as_str(),
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .unwrap();
+        ws
+    };
+
+    let mut unjoined = dial().await;
+    unjoined
+        .send(Message::Binary(b"not a join".to_vec().into()))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), unjoined.next())
+        .await
+        .expect("closed, not left hanging");
+    assert!(!matches!(next, Some(Ok(Message::Binary(_)))));
+
+    let mut joined = dial().await;
+    let join = Join {
+        instance: INSTANCE,
+        party_id: 0,
+    };
+    for frame in [
+        join.encode(),
+        b"unroutable".to_vec(),
+        signed(0, 0, 1).encode(),
+    ] {
+        joined.send(Message::Binary(frame.into())).await.unwrap();
+    }
+    let echoed = tokio::time::timeout(Duration::from_secs(5), joined.next()).await;
+    let Ok(Some(Ok(Message::Binary(bytes)))) = echoed else {
+        panic!("the junk frame must only be dropped, got {echoed:?}");
+    };
+    assert_eq!(bytes, signed(0, 0, 1).encode());
+}

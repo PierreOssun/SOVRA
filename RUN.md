@@ -40,8 +40,9 @@ and never triggers failover to the cold party.
 ### Shard rotation (proactive refresh)
 
 With **all n cosigners online and holding shards** (start the cold party for
-the ceremony), every shard re-randomizes under the **same address** and the
-entire previous generation — including any old backups — becomes useless:
+the ceremony), every shard re-randomizes under the **same address**. An old
+shard can no longer sign with a new one. A threshold of **old** shards still can,
+because the key has not changed — so destroy every old backup afterwards:
 
 ```bash
 curl -s -X POST http://127.0.0.1:3000/v1/recover
@@ -49,7 +50,9 @@ curl -s -X POST http://127.0.0.1:3000/v1/recover
 ```
 
 Sign something (`sovra-cli sign`), confirm the address, re-take the offline
-backup of the cold shard (see below), then stop the cold party again.
+backup of the cold shard (see below), destroy the previous one, then stop the
+cold party again. If you think two old shards may already have leaked, a refresh
+does not help: run a fresh DKG and move the funds.
 
 ### Recovery runbook (lost shard → degraded signing → migration)
 
@@ -70,9 +73,9 @@ shard as compromised and migrate promptly:
    `data_dir` (shard + `identity.key`; keep the seal key in a *separate*
    location). Restoring those files onto the cold host later is plain state
    restore — no ceremony — which makes this backup the closest thing the
-   scheme has to a seedphrase. One caveat: a backup only helps until the
-   next refresh/DKG invalidates its generation — re-take it after every
-   ceremony.
+   scheme has to a seedphrase. One caveat: after a refresh or DKG, a backup no
+   longer works with the live shards — re-take it after every ceremony, and
+   destroy the old one: two shards of the same old generation can still sign.
 
 A rotation where parties change or slots move needs `quorum_change` tooling
 (future milestone).
@@ -193,9 +196,11 @@ baseline**; a permissive recovery shard would weaken the whole scheme.
 These keys are required: `allowed_chain_ids`, `allowed_recipients` (addresses,
 `["*"]` = any, `[]` = deny all), `max_value_wei` (**decimal string** — a TOML
 integer caps at ~9.2 ETH), `allow_calldata`. The shipped samples allow only
-the demo burn address on Sepolia, up to 1 ETH, no calldata. One key is optional:
-`allow_contract_creation` (absent = `false`); creation also needs
-`allow_calldata = true`, since the init code travels in `data`.
+the demo burn address on Sepolia, up to 1 ETH plus 0.05 ETH of fees, no
+calldata. Two keys are optional: `allow_contract_creation` (absent = `false`;
+creation also needs `allow_calldata = true`, since the init code travels in
+`data`) and `max_fee_wei`, the ceiling on gas limit × maximum gas price (decimal
+string; absent = `max_value_wei` limits the fee as well).
 
 Deny demo — the sample policy refuses calldata, so signing the `--data`
 example above 403s with both vetoes attributed:

@@ -61,6 +61,11 @@ pub enum CertsError {
          trust root — delete every leftover leaf pair and re-run provisioning"
     )]
     StaleLeaf { path: PathBuf },
+    #[error(
+        "this CSR asks for certificate-authority powers, which no sovra node ever does — do \
+         not sign it, and treat the machine it came from as compromised"
+    )]
+    CaRequested,
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -230,10 +235,17 @@ pub fn generate_csr(
 /// CA-side half of CSR enrollment: sign a node's CSR into a standard sovra
 /// leaf. The CSR's CN and SANs are honored (that is what the operator
 /// reviews — see [`describe_csr`]); usages, EKUs and validity are stamped
-/// from CA policy so a requester can never ask for more than a leaf.
+/// from CA policy so a requester can never ask for more than a leaf. One that
+/// asks to be a CA is refused outright: sovra never writes such a request, so
+/// the operator must hear about it.
 /// Returns the certificate PEM — public data, send it back over anything.
 pub fn sign_csr(ca: &Ca, csr_pem: &str) -> Result<String, CertsError> {
     let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)?;
+    // rcgen copies a requested CA:TRUE into `is_ca`, and rustls would then
+    // accept certificates minted by that node.
+    if matches!(csr.params.is_ca, IsCa::Ca(_)) {
+        return Err(CertsError::CaRequested);
+    }
     csr.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     csr.params.extended_key_usages = vec![
         ExtendedKeyUsagePurpose::ServerAuth,
@@ -503,6 +515,55 @@ mod tests {
         std::fs::remove_file(&paths.key).unwrap();
         let err = generate_csr(dir.path(), "n", "sovra-n", &default_sans()).unwrap_err();
         assert!(matches!(err, CertsError::HalfPresent { .. }), "{err}");
+    }
+
+    /// Usages come from CA policy whatever the CSR asks for. `CA:TRUE` would
+    /// let one enrolled node mint certificates for every other process, so it
+    /// is refused, not dropped: it is the sign of a hostile node.
+    #[test]
+    fn csr_cannot_request_ca_powers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = ensure_ca(dir.path()).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(default_sans()).unwrap();
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
+        let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+
+        let der = parse_der(&sign_csr(&ca, &csr_pem).expect("sign"));
+        let (_, cert) = X509Certificate::from_der(&der).expect("x509");
+        assert!(!cert.is_ca(), "a CSR must never yield a CA certificate");
+        let usage = cert.key_usage().unwrap().expect("KU present").value;
+        assert!(usage.digital_signature() && !usage.key_cert_sign());
+        let eku = cert.extended_key_usage().unwrap().expect("EKU present");
+        assert!(!eku.value.code_signing);
+
+        for constraint in [
+            BasicConstraints::Unconstrained,
+            BasicConstraints::Constrained(0),
+        ] {
+            params.is_ca = IsCa::Ca(constraint);
+            let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+            let err = sign_csr(&ca, &csr_pem).unwrap_err();
+            assert!(matches!(err, CertsError::CaRequested), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, leaf) = mint(dir.path());
+        let csr = generate_csr(dir.path(), "node", "sovra-node", &default_sans()).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for key in [&dir.path().join(CA_KEY_FILE), &leaf.key, &csr.key] {
+            assert_eq!(mode(key), 0o600, "{}", key.display());
+        }
+        // Public halves must stay readable by a container's other uid.
+        for public in [&dir.path().join(CA_CERT_FILE), &leaf.cert, &csr.csr] {
+            assert_eq!(mode(public), 0o644, "{}", public.display());
+        }
     }
 
     #[test]

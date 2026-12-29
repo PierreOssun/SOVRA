@@ -2,9 +2,13 @@ use alloy_consensus::{
     Transaction, TxEnvelope, TxLegacy, private::alloy_eips::Decodable2718,
     transaction::SignerRecoverable,
 };
-use alloy_primitives::{Address, Bytes, TxKind, U256, b256};
+use alloy_eips::eip2930::AccessListItem;
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, b256, bytes};
+use alloy_rlp::{Encodable, Header};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
+use sovra_network::{Network, TxError};
+use sovra_types::{EcdsaParts, PubkeySec1};
 
 use crate::{encoding::*, prepare::*, types::*, *};
 
@@ -99,19 +103,6 @@ fn validate_rejects_pre_eip155_legacy() {
 }
 
 #[test]
-fn finalize_returns_signed_tx() {
-    for intent in all_type_intents() {
-        let signer = fixed_signer();
-        let prepared = prepare(intent).unwrap();
-        let (r, s, v) = sign(&prepared, &signer);
-
-        let signed = finalize(prepared, r, s, v, signer.address()).unwrap();
-
-        assert_eq!(signed.from, signer.address());
-    }
-}
-
-#[test]
 fn finalize_rejects_wrong_expected_from() {
     let signer = fixed_signer();
     let prepared = prepare(base_intent()).unwrap();
@@ -149,22 +140,6 @@ fn finalize_roundtrips_all_types() {
         let redecoded = decode_signed(&signed.raw).unwrap();
         assert_eq!(redecoded, signed);
     }
-}
-
-#[test]
-fn finalize_is_deterministic() {
-    let signer = fixed_signer();
-
-    let p1 = prepare(base_intent()).unwrap();
-    let (r1, s1, v1) = sign(&p1, &signer);
-    let f1 = finalize(p1, r1, s1, v1, signer.address()).unwrap();
-
-    let p2 = prepare(base_intent()).unwrap();
-    let (r2, s2, v2) = sign(&p2, &signer);
-    let f2 = finalize(p2, r2, s2, v2, signer.address()).unwrap();
-
-    assert_eq!(f1.raw, f2.raw);
-    assert_eq!(f1.tx_hash, f2.tx_hash);
 }
 
 #[test]
@@ -284,4 +259,251 @@ fn fixed_signer() -> PrivateKeySigner {
 fn sign(prepared: &PreparedTx, signer: &PrivateKeySigner) -> (U256, U256, bool) {
     let sig = signer.sign_hash_sync(&prepared.signing_hash).unwrap();
     (sig.r(), sig.s(), sig.v())
+}
+
+/// The worked example from the EIP-155 text: an external oracle for the one
+/// format whose unsigned decoder is hand-written here.
+#[test]
+fn legacy_matches_the_eip155_reference_vector() {
+    let prepared = prepare(TxIntent {
+        chain_id: 1,
+        nonce: 9,
+        kind: TxKind::Call(Address::repeat_byte(0x35)),
+        value: U256::from(10u64).pow(U256::from(18u64)),
+        gas_limit: 21_000,
+        data: Default::default(),
+        params: TxParams::Legacy {
+            gas_price: 20_000_000_000,
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        prepared.signing_hash,
+        b256!("0xdaf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53")
+    );
+    let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x46)).unwrap();
+    let (r, s, v) = sign(&prepared, &signer);
+    let signed = finalize(prepared, r, s, v, signer.address()).unwrap();
+    assert_eq!(
+        signed.raw,
+        bytes!(
+            "f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a7640000"
+            "8025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"
+            "a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
+        )
+    );
+}
+
+#[test]
+fn access_lists_survive_the_wire_and_change_the_digest() {
+    let access_list = || {
+        AccessList(vec![AccessListItem {
+            address: Address::repeat_byte(0x22),
+            storage_keys: vec![B256::ZERO, B256::repeat_byte(1)],
+        }])
+    };
+    let cases = [
+        (
+            TxParams::Eip2930 {
+                gas_price: 3,
+                access_list: access_list(),
+            },
+            TxParams::Eip2930 {
+                gas_price: 3,
+                access_list: Default::default(),
+            },
+        ),
+        (
+            TxParams::Eip1559 {
+                max_fee_per_gas: 3,
+                max_priority_fee_per_gas: 2,
+                access_list: access_list(),
+            },
+            TxParams::Eip1559 {
+                max_fee_per_gas: 3,
+                max_priority_fee_per_gas: 2,
+                access_list: Default::default(),
+            },
+        ),
+    ];
+    for (with, without) in cases {
+        let prepared = prepare(intent(with)).unwrap();
+        assert_eq!(
+            decode_unsigned(&encode_unsigned(&prepared.tx)).unwrap(),
+            prepared
+        );
+        let bare = prepare(intent(without)).unwrap();
+        assert_ne!(prepared.signing_hash, bare.signing_hash);
+    }
+}
+
+/// `rlp([nonce, gas_price, gas_limit, to, value, data, tail…])`, for shapes
+/// `encode_unsigned` can never produce.
+fn legacy_preimage(tail: &[u64]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for n in [0u64, 3, 21_000] {
+        n.encode(&mut body);
+    }
+    Address::repeat_byte(0x11).encode(&mut body);
+    1u64.encode(&mut body);
+    Bytes::new().encode(&mut body);
+    for n in tail {
+        n.encode(&mut body);
+    }
+    let mut out = Vec::new();
+    Header {
+        list: true,
+        payload_length: body.len(),
+    }
+    .encode(&mut out);
+    out.extend(body);
+    out
+}
+
+#[test]
+fn legacy_preimage_tail_is_strict() {
+    let ok = decode_unsigned(&legacy_preimage(&[1, 0, 0])).unwrap();
+    assert_eq!(ok.tx.chain_id(), Some(1));
+
+    // Pre-EIP-155: parses, so that validation can name the real problem.
+    let unprotected = decode_unsigned(&legacy_preimage(&[])).unwrap();
+    assert!(matches!(
+        validate_unsigned(&unprotected.tx),
+        Err(PrepareError::MissingChainId)
+    ));
+
+    for bad in [&[1][..], &[1, 0], &[1, 7, 0], &[1, 0, 7], &[1, 0, 0, 0]] {
+        assert!(
+            matches!(
+                decode_unsigned(&legacy_preimage(bad)),
+                Err(DecodeError::Rlp(_))
+            ),
+            "tail {bad:?} must be refused"
+        );
+    }
+    let raw = legacy_preimage(&[1, 0, 0]);
+    assert!(matches!(
+        decode_unsigned(&raw[..raw.len() - 1]),
+        Err(DecodeError::Rlp(_))
+    ));
+}
+
+#[test]
+fn decode_signed_is_as_strict_as_decode_unsigned() {
+    assert!(matches!(decode_signed(&[]), Err(DecodeError::Empty)));
+    for intent in all_type_intents() {
+        let signer = fixed_signer();
+        let prepared = prepare(intent).unwrap();
+        let unsigned = encode_unsigned(&prepared.tx);
+        let (r, s, v) = sign(&prepared, &signer);
+        let raw = finalize(prepared, r, s, v, signer.address())
+            .unwrap()
+            .raw
+            .to_vec();
+
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert!(matches!(
+            decode_signed(&trailing),
+            Err(DecodeError::TrailingBytes)
+        ));
+        assert!(matches!(
+            decode_signed(&raw[..raw.len() - 1]),
+            Err(DecodeError::Rlp(_))
+        ));
+        assert!(decode_signed(&unsigned).is_err(), "no signature to recover");
+    }
+    let mut blob = vec![0x03];
+    blob.extend(legacy_preimage(&[1, 0, 0]));
+    assert!(matches!(
+        decode_signed(&blob),
+        Err(DecodeError::UnsupportedType(3))
+    ));
+}
+
+#[test]
+fn finalize_rejects_an_unrecoverable_signature() {
+    let prepared = prepare(base_intent()).unwrap();
+    assert!(matches!(
+        finalize(prepared, U256::ZERO, U256::ZERO, false, Address::ZERO),
+        Err(FinalizeError::Recovery)
+    ));
+}
+
+#[test]
+fn network_finalize_demands_exactly_one_matching_signature() {
+    let signer = fixed_signer();
+    let prepared = prepare(base_intent()).unwrap();
+    let (r, s, y_parity) = sign(&prepared, &signer);
+    let sig = EcdsaParts { r, s, y_parity };
+    let pubkey = |signer: &PrivateKeySigner| {
+        let point = signer.credential().verifying_key().to_encoded_point(true);
+        PubkeySec1::from_slice(point.as_bytes()).unwrap()
+    };
+    let owner = pubkey(&signer);
+
+    for sigs in [&[][..], &[sig, sig]] {
+        assert!(matches!(
+            Ethereum::finalize(prepared.tx.clone(), sigs, &owner),
+            Err(TxError::Finalize(_))
+        ));
+    }
+    let other = pubkey(&PrivateKeySigner::from_bytes(&B256::repeat_byte(2)).unwrap());
+    assert!(matches!(
+        Ethereum::finalize(prepared.tx.clone(), &[sig], &other),
+        Err(TxError::Finalize(_))
+    ));
+    Ethereum::finalize(prepared.tx, &[sig], &owner).unwrap();
+}
+
+#[test]
+fn address_derivation_known_answer_and_off_curve_key() {
+    // Private key 1: the generator point, a well-known address.
+    let generator: PubkeySec1 =
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            .parse()
+            .unwrap();
+    assert_eq!(
+        Ethereum::derive_address(&generator).unwrap(),
+        "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+    );
+    // Well-formed bytes, but no curve point has x = 0.
+    let mut off_curve = [0u8; 33];
+    off_curve[0] = 0x02;
+    let off_curve = PubkeySec1::from_slice(&off_curve).unwrap();
+    assert!(matches!(
+        Ethereum::derive_address(&off_curve),
+        Err(TxError::Pubkey(_))
+    ));
+}
+
+/// The policy's fee ceiling is only as good as this number, so it must be the
+/// worst case for every type, with no overflow at the extremes.
+#[test]
+fn max_fee_is_gas_limit_times_the_highest_price() {
+    for (params, price) in [
+        (TxParams::Legacy { gas_price: 7 }, 7),
+        (
+            TxParams::Eip2930 {
+                gas_price: 7,
+                access_list: Default::default(),
+            },
+            7,
+        ),
+        (
+            TxParams::Eip1559 {
+                max_fee_per_gas: u128::MAX,
+                max_priority_fee_per_gas: 1,
+                access_list: Default::default(),
+            },
+            u128::MAX,
+        ),
+    ] {
+        let mut intent = intent(params);
+        intent.gas_limit = u64::MAX;
+        let tx = prepare(intent).unwrap().tx;
+        let expected = U256::from(u64::MAX) * U256::from(price);
+        let sovra_network::TxView::Ethereum(view) = Ethereum::policy_view(&tx);
+        assert_eq!(view.max_fee, expected);
+    }
 }

@@ -55,3 +55,23 @@ fn malformed_material_fails_with_the_path() {
         .expect("expected an error");
     assert!(err.to_string().contains("garbage.pem"), "{err}");
 }
+
+/// Valid PEM of the wrong kind: swapping cert and key is an easy slip, and
+/// must be reported as such rather than as a handshake failure later.
+#[test]
+fn swapped_cert_and_key_fail_with_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    materials(dir.path());
+    let ca = dir.path().join(sovra_certs::CA_CERT_FILE);
+    let cert = dir.path().join("cosigner0.cert.pem");
+    let key = dir.path().join("cosigner0.key.pem");
+    for (cert, key, named) in [
+        (&key, &key, "cosigner0.key.pem"),
+        (&cert, &cert, "cosigner0.cert.pem"),
+    ] {
+        let err = TlsMaterials::load(&ca, cert, key)
+            .err()
+            .expect("expected an error");
+        assert!(err.to_string().contains(named), "{err}");
+    }
+}

@@ -71,7 +71,8 @@ pub trait PartyRunner: Send + Sync {
 
     /// All-parties proactive re-randomize: every party brings its shard,
     /// every shard is replaced, the public key is unchanged (verified against
-    /// the caller-supplied expected key). Old shards become useless.
+    /// the caller-supplied expected key). An old shard cannot sign with
+    /// a new one; a threshold of old ones still can.
     fn refresh(
         &self,
         ctx: &PartyContext,

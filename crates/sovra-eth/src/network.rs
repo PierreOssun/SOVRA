@@ -40,6 +40,7 @@ impl Network for Ethereum {
             chain_id: tx.chain_id().unwrap_or_default(),
             to: tx.to(),
             value: tx.value(),
+            max_fee: tx.max_fee(),
             data: tx.input(),
         })
     }

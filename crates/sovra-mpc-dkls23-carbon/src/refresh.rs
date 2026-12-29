@@ -11,7 +11,8 @@
 //! round 1: zero-polynomial Shamir fragments, sealed p2p; own kept.
 //! round 2: `ProofCommitment` broadcast, zero-share transmits sealed p2p.
 //! round 3: zero-share + mul transmits (big OT payloads), sealed p2p only.
-//! local:   phase4 → the refreshed `Party`; old shards are dead.
+//! local:   phase4 → the refreshed `Party`; an old shard cannot sign with it
+//!          (a threshold of old ones still can).
 
 use dkls23_secp256k1::protocols::dkg::ProofCommitment;
 use sovra_mpc::{EnvelopeRelay, Exchange, Expect, MpcError, PartyContext, RoundOutbox, op};
@@ -125,58 +126,57 @@ pub(crate) async fn refresh_party(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use alloy_primitives::B256;
     use sovra_mpc::{MemoryHub, PartyRunner};
+    use sovra_types::EcdsaParts;
 
     use super::*;
     use crate::{CarbonRunner, testutil};
 
-    /// The security point of proactive refresh, migrated from the silence
-    /// backend's `refresh_..._kills_old_generation` test: after a refresh, a
-    /// PRE-refresh shard mixed with a new one must never co-sign a valid
-    /// wallet signature — a stolen old shard is worthless. The assertion
-    /// leans on `sign_party`'s built-in trial-recovery gate: it only ever
-    /// returns `Ok` for a signature that recovers to the wallet key, so
-    /// *any* `Ok` here would mean the old generation still signs. Depending
-    /// on where the zero-share/OT inconsistency surfaces, a party may error
-    /// or time out its round — both are passes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_old_shard_cannot_co_sign_after_refresh() {
+    /// One DKG, then one refresh: `(contexts, old shards, new shards, key)`.
+    async fn two_generations() -> (Vec<PartyContext>, Vec<KeyShare>, Vec<KeyShare>, PubkeySec1) {
         let ctxs = testutil::contexts(2, 3);
-        let results = testutil::run_dkg(ctxs.clone()).await;
-        let (old_shares, _): (Vec<_>, Vec<_>) = results
+        let (old, pks): (Vec<_>, Vec<_>) = testutil::run_dkg(ctxs.clone())
+            .await
             .into_iter()
             .map(|r| r.expect("dkg completes"))
             .unzip();
-        let expected = CarbonRunner.public_key_of(&old_shares[0]).unwrap();
-
+        let key = pks[0];
         let hub = MemoryHub::new();
         let mut tasks = Vec::new();
         for ctx in &ctxs {
             let mut ctx = ctx.clone();
-            ctx.instance = B256::repeat_byte(0x5D);
-            let share = old_shares[ctx.party_id as usize].clone();
+            ctx.instance = B256::repeat_byte(0x5F);
+            let share = old[ctx.party_id as usize].clone();
             let mut relay = hub.connect(ctx.party_id);
             tasks.push(tokio::spawn(async move {
-                CarbonRunner
-                    .refresh(&ctx, &share, &expected, &mut relay)
-                    .await
+                CarbonRunner.refresh(&ctx, &share, &key, &mut relay).await
             }));
         }
-        let mut new_shares = Vec::new();
+        let mut new = Vec::new();
         for t in tasks {
-            new_shares.push(t.await.unwrap().expect("refresh completes").0);
+            let (share, pk) = t.await.unwrap().expect("refresh completes");
+            assert_eq!(pk, key, "refresh must not change the public key");
+            new.push(share);
         }
+        (ctxs, old, new, key)
+    }
 
-        // Mixed generations: party 1 brings its NEW shard, party 2 the OLD
-        // one it should have destroyed. Same wallet key on both, so all the
-        // pre-relay checks pass — the protocol itself must be what fails.
+    /// Parties 1 and 2 sign one digest, each with the shard given.
+    async fn sign_pair(
+        ctxs: &[PartyContext],
+        shares: [&KeyShare; 2],
+        ttl: Duration,
+    ) -> Vec<Result<EcdsaParts, MpcError>> {
         let hub = MemoryHub::new();
         let mut tasks = Vec::new();
-        for (p, share) in [(1u8, new_shares[1].clone()), (2u8, old_shares[2].clone())] {
+        for (p, share) in [1u8, 2].into_iter().zip(shares) {
             let mut ctx = ctxs[p as usize].clone();
             ctx.instance = B256::repeat_byte(0x5C);
-            ctx.ttl = std::time::Duration::from_secs(5); // a stalled round is a pass
+            ctx.ttl = ttl;
+            let share = share.clone();
             let mut relay = hub.connect(p);
             tasks.push(tokio::spawn(async move {
                 CarbonRunner
@@ -184,69 +184,54 @@ mod tests {
                     .await
             }));
         }
+        let mut out = Vec::new();
         for t in tasks {
-            let result = t.await.expect("task not cancelled");
+            out.push(t.await.expect("task not cancelled"));
+        }
+        out
+    }
+
+    const TTL: Duration = Duration::from_secs(30);
+
+    /// What a refresh buys: ONE stolen old shard is worthless beside a new
+    /// one. `sign_party` only returns `Ok` for a signature that recovers to
+    /// the wallet key, so any `Ok` here would mean the old shard still signs.
+    /// A party may error or time out its round; both are passes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_shard_cannot_co_sign_after_refresh() {
+        let (ctxs, old, new, _) = two_generations().await;
+        let stalled_is_a_pass = Duration::from_secs(5);
+        for result in sign_pair(&ctxs, [&new[1], &old[2]], stalled_is_a_pass).await {
             assert!(
                 result.is_err(),
-                "an old shard co-signed a valid wallet signature after refresh: {result:?}"
+                "an old shard co-signed after refresh: {result:?}"
             );
         }
     }
 
+    /// What a refresh does NOT buy: the public key is unchanged, so a
+    /// threshold of shards from the SAME old generation still signs. Old
+    /// shards and backups must be destroyed, not just superseded.
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_preserves_the_key_and_new_shards_sign() {
-        let ctxs = testutil::contexts(2, 3);
-        let results = testutil::run_dkg(ctxs.clone()).await;
-        let (shares, pks): (Vec<_>, Vec<_>) = results
+    async fn a_threshold_of_old_shards_still_signs_after_refresh() {
+        let (ctxs, old, _, _) = two_generations().await;
+        for result in sign_pair(&ctxs, [&old[1], &old[2]], TTL).await {
+            result.expect("same-generation shards stay valid");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_rotates_every_shard_and_the_new_ones_sign() {
+        let (ctxs, old, new, key) = two_generations().await;
+        for (old, new) in old.iter().zip(&new) {
+            assert_ne!(old, new, "shard must rotate");
+            assert_eq!(CarbonRunner.public_key_of(new).unwrap(), key);
+        }
+        let parts: Vec<_> = sign_pair(&ctxs, [&new[1], &new[2]], TTL)
+            .await
             .into_iter()
-            .map(|r| r.expect("dkg completes"))
-            .unzip();
-
-        // All three re-randomize; the wallet key must come back unchanged
-        // and every shard must actually rotate.
-        let hub = MemoryHub::new();
-        let mut tasks = Vec::new();
-        for ctx in &ctxs {
-            let mut ctx = ctx.clone();
-            ctx.instance = B256::repeat_byte(0x5F);
-            let share = shares[ctx.party_id as usize].clone();
-            let expected = pks[0];
-            let mut relay = hub.connect(ctx.party_id);
-            tasks.push(tokio::spawn(async move {
-                CarbonRunner
-                    .refresh(&ctx, &share, &expected, &mut relay)
-                    .await
-            }));
-        }
-        let mut new_shares = Vec::new();
-        for (id, t) in tasks.into_iter().enumerate() {
-            let (share, pk) = t
-                .await
-                .expect("task not cancelled")
-                .expect("refresh completes");
-            assert_eq!(pk, pks[0], "refresh must not change the public key");
-            assert_ne!(share, shares[id], "shard must rotate");
-            new_shares.push(share);
-        }
-
-        // The refreshed generation signs: subset {1, 2}.
-        let hub = MemoryHub::new();
-        let mut tasks = Vec::new();
-        for &p in &[1u8, 2] {
-            let mut ctx = ctxs[p as usize].clone();
-            ctx.instance = B256::repeat_byte(0x5E);
-            let share = new_shares[p as usize].clone();
-            let mut relay = hub.connect(p);
-            tasks.push(tokio::spawn(async move {
-                CarbonRunner
-                    .sign(&ctx, &share, B256::repeat_byte(0xAB), &[1, 2], &mut relay)
-                    .await
-            }));
-        }
-        let mut parts = Vec::new();
-        for t in tasks {
-            parts.push(t.await.unwrap().expect("new generation signs"));
-        }
+            .map(|r| r.expect("new generation signs"))
+            .collect();
         assert_eq!(parts[0], parts[1]);
     }
 

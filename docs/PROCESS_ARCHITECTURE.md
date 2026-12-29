@@ -60,8 +60,8 @@ policy before any MPC round.
 
 Two planes: **control** (HTTPS/JSON, api commands the cosigners and
 cross-checks their answers; DKG goes to all n after a `GET /roster`
-consistency pre-flight, sign goes to the first t *ready* parties in
-preference order — selected before asking, never re-selected on a veto) and
+consistency pre-flight, sign goes to the first t *ready* parties on one
+ceremony version in preference order — selected before asking, never re-selected on a veto) and
 **relay** (WebSocket over TLS, opaque MPC
 round messages through the hub *inside* the api process). Both internal
 planes are **mTLS against the project CA** (`certs/`, seeded by `cargo xtask
@@ -71,8 +71,9 @@ cosigners also expose `GET /identity`, `GET /health`, `GET /roster` (DKG
 pre-flight), `GET /pubkey` and `POST /refresh` (the proactive
 refresh ceremony), and the api exposes `GET /v1/dkg` (active key) and
 `POST /v1/recover` (operator-triggered refresh: re-randomizes every shard at
-the same address and invalidates the whole previous generation; requires all
-n online *and holding a shard* — a lost shard is a migration, see `RUN.md`).
+the same address, so an old shard cannot sign with a new one — though t old
+shards together still can, so old backups must be destroyed; requires all n
+online *and holding a shard* — a lost shard is a migration, see `RUN.md`).
 
 ```mermaid
 graph LR

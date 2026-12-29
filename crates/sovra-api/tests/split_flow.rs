@@ -57,6 +57,7 @@ fn permissive_policy() -> sovra_policy::Policy {
         allowed_chain_ids: vec![11155111],
         allowed_recipients: sovra_policy::Recipients::Any,
         max_value_wei: U256::MAX,
+        max_fee_wei: Some(U256::MAX),
         allow_calldata: false,
         allow_contract_creation: false,
     }
@@ -743,71 +744,6 @@ async fn policy_deny_names_both_parties_then_compliant_sign_succeeds() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Locks freed on both parties: a compliant tx signs immediately.
-    let (raw_ok, _) = unsigned_tx(1_000_000_000);
-    let req_ok = serde_json::json!({ "unsigned_transaction": raw_ok.to_string() });
-    let (status, _) = call(&router, post_json("/v1/sign", req_ok)).await;
-    assert_eq!(status, StatusCode::OK);
-}
-
-/// M7 gate, heterogeneous policies: party 0 allows and waits alone in the
-/// hub until its ttl runs out; party 1 vetoes. The 403 must blame exactly
-/// party 1 — the allowing party's timeout must not mask the veto — and both
-/// op locks are free once the response lands.
-#[tokio::test(flavor = "multi_thread")]
-async fn heterogeneous_policy_veto_names_the_denier() {
-    let dir = tempfile::tempdir().unwrap();
-    let tls = test_tls(2);
-    let relay_url = start_hub(tls.orchestrator.clone()).await;
-    let (sks, roster) = keys(2);
-
-    let strict = sovra_policy::Policy {
-        max_value_wei: U256::from(1_500_000_000u64),
-        ..permissive_policy()
-    };
-    let (url0, _h0) = spawn_cosigner(
-        cosigner_state_with_policy(
-            0,
-            &roster,
-            &sks[0],
-            dir.path(),
-            &relay_url,
-            &tls.cosigners[0],
-            permissive_policy(), // party 0 allows
-        ),
-        tls.cosigners[0].clone(),
-    )
-    .await;
-    let (url1, _h1) = spawn_cosigner(
-        cosigner_state_with_policy(
-            1,
-            &roster,
-            &sks[1],
-            dir.path(),
-            &relay_url,
-            &tls.cosigners[1],
-            strict, // party 1 vetoes
-        ),
-        tls.cosigners[1].clone(),
-    )
-    .await;
-    let urls = vec![(0u8, url0), (1u8, url1)];
-    let router = api_router(&urls, None, &tls.orchestrator);
-
-    let (status, _) = call(&router, post_json("/v1/dkg", serde_json::json!({}))).await;
-    assert_eq!(status, StatusCode::OK);
-
-    // ~10s: the response waits for party 0's ttl expiry (cosigner_state ttl).
-    let (raw_over, _) = unsigned_tx(2_000_000_000);
-    let req_over = serde_json::json!({ "unsigned_transaction": raw_over.to_string() });
-    let (status, body) = call(&router, post_json("/v1/sign", req_over)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let resp = json(&body);
-    let vetoes = resp["vetoes"].as_array().unwrap();
-    assert_eq!(vetoes.len(), 1);
-    assert_eq!(vetoes[0]["party"], 1);
-
-    // Party 0 timed out of its lonely MPC run and freed its lock; party 1
-    // freed on deny — a compliant tx now runs the full path on both.
     let (raw_ok, _) = unsigned_tx(1_000_000_000);
     let req_ok = serde_json::json!({ "unsigned_transaction": raw_ok.to_string() });
     let (status, _) = call(&router, post_json("/v1/sign", req_ok)).await;

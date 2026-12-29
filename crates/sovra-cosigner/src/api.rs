@@ -187,8 +187,8 @@ fn assert_scheme(
 /// scheme assertions → dial → run under the ttl), and every party must hold
 /// a shard — a missing one is the operator's cue that this host needs the
 /// recovery flow (degraded signing + fresh DKG), not a refresh. `save_shard`
-/// overwrites atomically: the old generation is dead the moment the
-/// ceremony completes.
+/// overwrites atomically, so no old shard stays here; a threshold of old
+/// copies kept elsewhere could still sign.
 pub async fn refresh(
     State(state): State<Arc<CosignerState>>,
     Json(req): Json<StartRefreshRequest>,

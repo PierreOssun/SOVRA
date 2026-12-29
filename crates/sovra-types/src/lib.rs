@@ -188,4 +188,16 @@ mod tests {
             "\"ethereum\""
         );
     }
+
+    #[test]
+    fn pubkey_parses_without_prefix_and_rejects_bad_hex() {
+        let pk = PubkeySec1::from_slice(&valid()).unwrap();
+        let bare = pk.to_string().trim_start_matches("0x").to_owned();
+        assert_eq!(bare.parse::<PubkeySec1>().unwrap(), pk);
+        for bad in ["", "0x", "zz", "0x02ab", "not hex"] {
+            let err = bad.parse::<PubkeySec1>().unwrap_err();
+            assert!(err.to_string().contains("invalid compressed SEC1"), "{err}");
+        }
+        assert!(serde_json::from_str::<PubkeySec1>("\"0x02\"").is_err());
+    }
 }

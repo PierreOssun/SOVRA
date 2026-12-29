@@ -33,8 +33,9 @@ pub trait MpcBackend {
     ) -> impl Future<Output = Result<Vec<EcdsaParts>, MpcError>> + Send;
 
     /// All-parties proactive re-randomize: every party brings its shard,
-    /// every shard is replaced, and every old shard is rendered useless; the
-    /// public key is unchanged. Returns that key — callers verify it against
+    /// every shard is replaced, and an old shard can no longer sign with a new
+    /// one (a threshold of old ones still can, so old copies must be
+    /// destroyed); the public key is unchanged. Returns that key — callers verify it against
     /// the active one. Lost-shard recovery is deliberately NOT a protocol
     /// operation: lose a shard → sign with the surviving subset, run a fresh
     /// DKG, migrate funds to the new address.

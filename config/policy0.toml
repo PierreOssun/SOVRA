@@ -10,5 +10,9 @@ allowed_recipients = ["0x000000000000000000000000000000000000dead"]
 # Decimal string, NOT a TOML integer (i64 would cap at ~9.2 ETH).
 max_value_wei = "1000000000000000000" # 1 ETH
 
+# Most a transaction may cost in fees (gas limit x maximum gas price), on top of
+# its value. Without this key, max_value_wei is the limit for fees too.
+max_fee_wei = "50000000000000000" # 0.05 ETH
+
 # false = calldata must be exactly empty (plain value transfers only).
 allow_calldata = false

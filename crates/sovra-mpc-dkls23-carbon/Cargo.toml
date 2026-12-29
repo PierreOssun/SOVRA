@@ -17,12 +17,13 @@ rand = { workspace = true }
 # Pinned exact: this is the signing protocol itself, so every bump is a
 # reviewed change. Never go below 0.5.2 — earlier releases (all yanked) derive
 # the base-OT point with a publicly known discrete log, which reveals the
-# receiver's choice bits to its peer. Ceremonies (dkg, refresh) do not
-# interoperate across that boundary: upgrade every cosigner together.
-dkls23-secp256k1 = "=0.5.2"
-# Not used directly: dkls23-secp256k1 only asks for "^0.5.2" of the crate that
+# receiver's choice bits to its peer. 0.6.x changed every message (dkg, refresh
+# and sign), so it does not interoperate with 0.5.x: upgrade every cosigner
+# together, and bump CEREMONY_VERSION whenever that happens again.
+dkls23-secp256k1 = "=0.6.2"
+# Not used directly: dkls23-secp256k1 only asks for "^0.6.2" of the crate that
 # actually holds the protocol, so the exact pin has to be repeated here.
-dkls23-core = "=0.5.2"
+dkls23-core = "=0.6.2"
 # The k256/elliptic-curve generation dkls23-core is built against —
 # deliberately NOT the workspace k256 (0.13, pinned by alloy); the two
 # generations never share a type, everything crossing this crate's boundary

@@ -61,7 +61,8 @@ pub struct PublicKeyInfo {
     pub public_key: PubkeySec1,
 }
 
-/// `GET /roster` response — the DKG pre-flight consistency probe. The
+/// `GET /roster` response — the DKG pre-flight consistency probe, also read
+/// for its version when signers are selected. The
 /// orchestrator only compares these for equality across parties (and against
 /// its own n/threshold config); the hash definition lives in sovra-cosigner.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -70,7 +71,7 @@ pub struct RosterInfo {
     pub threshold: u8,
     pub roster_hash: B256,
     /// Wire generation of the MPC ceremonies this party runs; parties on
-    /// different ones cannot complete a dkg or refresh together. Cosigners
+    /// different ones cannot complete a dkg, refresh or sign together. Cosigners
     /// that predate the field report nothing, which reads as 0.
     #[serde(default)]
     pub ceremony_version: u8,
@@ -117,3 +118,17 @@ impl From<SignParts> for EcdsaParts {
 pub const CORRELATION_HEADER: &str = "x-correlation-id";
 
 tokio::task_local! { pub static CORRELATION_ID: String; }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cosigners that predate the field must read as "version 0", so the
+    /// pre-flight names the upgrade instead of failing to parse.
+    #[test]
+    fn roster_info_without_a_ceremony_version_reads_as_zero() {
+        let json = serde_json::json!({ "n": 3, "threshold": 2, "roster_hash": B256::ZERO });
+        let info: RosterInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(info.ceremony_version, 0);
+    }
+}

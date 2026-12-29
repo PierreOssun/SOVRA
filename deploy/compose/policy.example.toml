@@ -8,4 +8,8 @@ allowed_recipients = ["0x000000000000000000000000000000000000dead"]
 
 max_value_wei = "1000000000000000000" # 1 ETH, decimal string
 
+# Most a transaction may cost in fees (gas limit x maximum gas price), on top of
+# its value. Without this key, max_value_wei is the limit for fees too.
+max_fee_wei = "50000000000000000" # 0.05 ETH
+
 allow_calldata = false

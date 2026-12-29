@@ -144,7 +144,13 @@ cmd_certs() {
 
 cmd_up() {
   load_env
-  $COMPOSE pull -q 2>/dev/null || true
+  # Not fatal, so a locally built or cached image still starts offline. But
+  # say it: a host left on an old release cannot sign with upgraded ones.
+  $COMPOSE pull -q || {
+    echo "sovra: WARNING — image pull failed (reason above); starting the image already on" >&2
+    echo "       this host, which may be an OLDER release. If you are upgrading, fix the" >&2
+    echo "       pull and run 'sovra up' again before using the fleet." >&2
+  }
   $COMPOSE up -d
   if [ "$ROLE" = demo ]; then
     echo "waiting for the demo ceremony + DKG..."

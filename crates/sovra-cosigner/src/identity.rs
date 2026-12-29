@@ -40,3 +40,39 @@ pub fn load_or_generate(data_dir: &Path) -> Result<SigningKey, CosignerError> {
         Ok(key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_minted_once_then_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("not/yet/created");
+        let first = load_or_generate(&data_dir).unwrap();
+        let second = load_or_generate(&data_dir).unwrap();
+        assert_eq!(first.to_bytes(), second.to_bytes());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = data_dir.join(IDENTITY_FILE);
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// Every peer pins this key, so a damaged file must stop the process and
+    /// be left as found: silently minting a new one breaks the whole roster.
+    #[test]
+    fn a_damaged_identity_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(IDENTITY_FILE);
+        for len in [0, 31, 33] {
+            std::fs::write(&path, vec![7u8; len]).unwrap();
+            let err = load_or_generate(dir.path()).unwrap_err();
+            assert!(err.to_string().contains("refusing to regenerate"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), vec![7u8; len]);
+        }
+    }
+}

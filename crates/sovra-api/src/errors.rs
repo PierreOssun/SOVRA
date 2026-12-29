@@ -143,3 +143,73 @@ impl IntoResponse for ApiError {
         (status, Json(body)).into_response()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sovra_mpc::Veto;
+
+    use super::*;
+
+    /// 5xx bodies are fixed strings: the detail goes to the log only. 4xx
+    /// bodies carry the reason, because the caller can act on it.
+    #[test]
+    fn internal_detail_never_reaches_the_client() {
+        const SECRET: &str = "/var/lib/sovra/party0";
+        let detail = || SECRET.to_owned();
+        for (err, status) in [
+            (ApiError::Mpc(MpcError::Transport(detail())), 502),
+            (ApiError::Mpc(MpcError::Dkg(detail())), 502),
+            (ApiError::Mpc(MpcError::Sign(detail())), 502),
+            (ApiError::Mpc(MpcError::PartyMismatch(detail())), 500),
+            (ApiError::Mpc(MpcError::Deserialize), 500),
+            (ApiError::Tx(TxError::Finalize(detail())), 500),
+            (ApiError::Tx(TxError::Pubkey(detail())), 500),
+            (ApiError::Pubkey(PubkeyError), 500),
+            (ApiError::Tx(TxError::Decode("why".into())), 400),
+            (ApiError::Tx(TxError::Validate("why".into())), 400),
+            (ApiError::DkgNotFound, 404),
+            (ApiError::SigningInProgress, 409),
+        ] {
+            let shown = err.to_string();
+            let (code, body) = render(err);
+            assert_eq!(code, status, "{shown}");
+            assert!(!body.contains(SECRET), "{body}");
+            assert_eq!(body.contains(&shown), status < 500, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_veto_lists_every_party_and_reason() {
+        let vetoes = [(0, "ceiling"), (2, "recipient")].map(|(party, reason)| Veto {
+            party,
+            reason: reason.into(),
+        });
+        let (code, body) = render(ApiError::Mpc(MpcError::Rejected {
+            vetoes: vetoes.into(),
+        }));
+        assert_eq!(code, 403);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["vetoes"],
+            serde_json::json!([
+                { "party": 0, "reason": "ceiling" },
+                { "party": 2, "reason": "recipient" },
+            ])
+        );
+    }
+
+    fn render(err: ApiError) -> (u16, String) {
+        use http_body_util::BodyExt;
+        let (parts, body) = err.into_response().into_parts();
+        let body = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(body.collect())
+            .unwrap()
+            .to_bytes();
+        (
+            parts.status.as_u16(),
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+}

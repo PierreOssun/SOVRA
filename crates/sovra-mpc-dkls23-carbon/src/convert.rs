@@ -54,6 +54,7 @@ pub fn compress_pk(pk: &k256::AffinePoint) -> PubkeySec1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::contexts;
 
     #[test]
     fn index_mapping_roundtrips_across_the_full_domain() {
@@ -68,12 +69,42 @@ mod tests {
         cidx(255);
     }
 
+    /// Known multiples of the generator, one per parity.
     #[test]
-    fn compress_pk_yields_canonical_sec1() {
+    fn compress_pk_matches_known_points() {
         use elliptic_curve::group::CurveAffine;
-        let pk = (k256::AffinePoint::generator() * k256::Scalar::from(7u64)).to_affine();
-        let sec1 = compress_pk(&pk);
-        assert!(matches!(sec1.as_bytes()[0], 0x02 | 0x03));
-        assert_eq!(sec1.as_bytes().len(), 33);
+        for (k, expected) in [
+            (
+                7u64,
+                "0x025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc",
+            ),
+            (
+                6,
+                "0x03fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556",
+            ),
+        ] {
+            let point = k256::AffinePoint::generator() * k256::Scalar::from(k);
+            assert_eq!(compress_pk(&point.to_affine()).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn scheme_refuses_out_of_bounds_contexts() {
+        let (params, index) = scheme(&contexts(2, 3)[2]).unwrap();
+        assert_eq!((params.threshold, params.share_count), (2, 3));
+        assert_eq!(sidx(index), 2);
+
+        for (t, n) in [(1u8, 3u8), (4, 3), (0, 2)] {
+            assert!(scheme(&contexts(t, n)[0]).is_err(), "{t}-of-{n}");
+        }
+        let mut alone = contexts(2, 2).remove(0);
+        alone.party_vks.truncate(1);
+        assert!(scheme(&alone).is_err(), "one-party roster");
+        let mut stranger = contexts(2, 2).remove(0);
+        stranger.party_id = 2;
+        assert!(scheme(&stranger).is_err(), "id outside the roster");
+        let mut crowd = contexts(2, 2).remove(0);
+        crowd.party_vks = vec![crowd.party_vks[0]; 256];
+        assert!(scheme(&crowd).is_err(), "n does not fit the wire's u8");
     }
 }

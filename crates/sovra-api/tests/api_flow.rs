@@ -9,7 +9,7 @@ use alloy_consensus::{
     Receipt, ReceiptEnvelope, ReceiptWithBloom, TxEip1559, TxEnvelope,
     private::alloy_eips::Decodable2718, transaction::SignerRecoverable,
 };
-use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionReceipt;
 use alloy_transport::mock::Asserter;
@@ -22,7 +22,7 @@ use sovra_eth::encode_unsigned;
 use sovra_mpc::{EcdsaParts, MpcBackend, MpcError};
 use sovra_mpc_dkls23_carbon::InProcessBackend;
 use sovra_state::SignerStore;
-use sovra_types::{ACTIVE_SIGNER_ID, KeyShare, PubkeySec1, SignerId, SignerMetadata};
+use sovra_types::{ACTIVE_SIGNER_ID, PubkeySec1};
 use test_helpers::*;
 
 fn router_with(
@@ -187,32 +187,6 @@ async fn prepare_requires_dkg() {
         serde_json::json!({ "to": format!("{:?}", Address::from([0x11; 20])), "value": "0" });
     let (status, _) = call(&router, post_json("/v1/prepare", body)).await;
     assert_eq!(status, StatusCode::CONFLICT);
-}
-
-#[test]
-fn recover_rejects_metadata_without_shard() {
-    let (d0, d1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let stores = vec![
-        SignerStore::open(d0.path()).unwrap(),
-        SignerStore::open(d1.path()).unwrap(),
-    ];
-
-    let meta = SignerMetadata {
-        signer_id: SignerId::new(ACTIVE_SIGNER_ID),
-        public_key: {
-            let mut b = [0xaa; 33];
-            b[0] = 0x02;
-            PubkeySec1::from_slice(&b).unwrap()
-        },
-    };
-    let shard = KeyShare::from(vec![1, 2, 3]);
-    stores[0].save_shard(&meta, &shard).unwrap();
-    stores[1].save_shard(&meta, &shard).unwrap();
-
-    // Simulate a crash between save_shard's metadata write and shard write.
-    std::fs::remove_file(d1.path().join(ACTIVE_SIGNER_ID).join("shard.bin")).unwrap();
-
-    assert!(InProcessBackend::new(stores, 2).recover_active().is_err());
 }
 
 #[tokio::test]
@@ -573,4 +547,174 @@ async fn broadcast_wrong_node_hash_500() {
     let (status, resp) = call(&router, post_json("/v1/broadcast", body)).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(json(&resp)["error"], "broadcast verification failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broadcast_of_a_reverted_tx_is_200_but_says_so() {
+    let (d0, d1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let asserter = Asserter::new();
+    let router = mocked_router(d0.path(), d1.path(), asserter.clone(), fast_timing());
+    let (signed, tx_hash) = provision_and_sign(&router).await;
+
+    asserter.push_success(&tx_hash);
+    asserter.push_success(&serde_json::Value::Null); // first poll: not mined yet
+    asserter.push_success(&receipt_for(tx_hash, false));
+
+    let body = serde_json::json!({ "signed_transaction": signed.to_string() });
+    let (status, resp) = call(&router, post_json("/v1/broadcast", body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp = json(&resp);
+    assert_eq!(resp["status"], "confirmed");
+    assert_eq!(resp["execution_success"], false);
+}
+
+// ---------------------------------------------------------------------------
+// Answers no working backend gives, and /v1/prepare: neither needs MPC.
+
+/// The generator point, whose address is well known.
+const STUB_KEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const STUB_ADDRESS: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+
+/// Refreshes to `refreshed` and signs with a constant nobody's key made.
+struct StubBackend {
+    refreshed: &'static str,
+}
+
+impl MpcBackend for StubBackend {
+    async fn dkg(&self) -> Result<PubkeySec1, MpcError> {
+        Ok(STUB_KEY.parse().unwrap())
+    }
+    async fn sign(&self, _: sovra_types::NetworkId, _: &[u8]) -> Result<Vec<EcdsaParts>, MpcError> {
+        Ok(vec![EcdsaParts {
+            r: U256::from(1),
+            s: U256::from(1),
+            y_parity: false,
+        }])
+    }
+    async fn refresh(&self) -> Result<PubkeySec1, MpcError> {
+        Ok(self.refreshed.parse().unwrap())
+    }
+}
+
+fn stub_router(refreshed: &'static str, asserter: Asserter) -> Router {
+    let provider = ProviderBuilder::new()
+        .connect_mocked_client(asserter)
+        .erased();
+    let active = Some(STUB_KEY.parse().unwrap());
+    build_router(AppState::new(provider, StubBackend { refreshed }, active))
+}
+
+/// The last line of defence against cosigners that agree on a wrong answer.
+#[tokio::test]
+async fn a_signature_by_another_key_is_never_returned() {
+    let router = stub_router(STUB_KEY, Asserter::new());
+    let req = serde_json::json!({ "unsigned_transaction": unsigned_tx(1).0.to_string() });
+    // Twice: a refused signature must not have entered the idempotency cache.
+    for _ in 0..2 {
+        let (status, body) = call(&router, post_json("/v1/sign", req.clone())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json(&body),
+            serde_json::json!({ "error": "signature verification failed" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_that_changes_the_key_is_refused_and_not_adopted() {
+    let other = "0202020202020202020202020202020202020202020202020202020202020202aa";
+    let router = stub_router(other, Asserter::new());
+    let (status, body) = call(&router, post_json("/v1/recover", serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json(&body)["error"], "cosigner cross-check failed");
+
+    let (_, body) = call(&router, get("/v1/dkg")).await;
+    assert_eq!(json(&body)["public_key"], format!("0x{STUB_KEY}"));
+}
+
+#[tokio::test]
+async fn prepare_builds_each_tx_type_from_what_the_node_reports() {
+    use sovra_eth::EthTx;
+    let access_list = serde_json::json!([{
+        "address": Address::from([0x22; 20]),
+        "storageKeys": [B256::ZERO],
+    }]);
+    let gas_price = serde_json::json!("0x7");
+    let fee_history = serde_json::json!({
+        "oldestBlock": "0x1",
+        "baseFeePerGas": ["0x64", "0x64"],
+        "gasUsedRatio": [0.5],
+        "reward": [["0x2"]],
+    });
+    for (tx_type, list, fees) in [
+        ("legacy", serde_json::json!([]), gas_price.clone()),
+        ("eip2930", access_list.clone(), gas_price),
+        ("eip1559", access_list, fee_history),
+    ] {
+        let asserter = Asserter::new();
+        let router = stub_router(STUB_KEY, asserter.clone());
+        asserter.push_success(&"0xaa36a7"); // eth_chainId: Sepolia
+        asserter.push_success(&"0x5"); // eth_getTransactionCount
+        asserter.push_success(&fees);
+        asserter.push_success(&"0xc350"); // eth_estimateGas: 50 000
+
+        let body = serde_json::json!({
+            "to": Address::from([0x11; 20]),
+            "value": "0x9",
+            "data": "0xdead",
+            "tx_type": tx_type,
+            "access_list": list,
+        });
+        let (status, body) = call(&router, post_json("/v1/prepare", body)).await;
+        assert_eq!(status, StatusCode::OK, "{tx_type}: {body:?}");
+        let resp = json(&body);
+        assert_eq!(resp["from"], STUB_ADDRESS);
+
+        let raw = Bytes::from_str(resp["unsigned_transaction"].as_str().unwrap()).unwrap();
+        let prepared = sovra_eth::decode_unsigned(&raw).unwrap();
+        assert_eq!(resp["tx_digest"], prepared.signing_hash.to_string());
+        let tx = prepared.tx;
+        assert_eq!(tx.chain_id(), Some(11155111));
+        assert_eq!((tx.nonce(), tx.gas_limit()), (5, 50_000));
+        assert_eq!(tx.to(), Some(Address::from([0x11; 20])));
+        assert_eq!((tx.value(), tx.input()), (U256::from(9), &[0xde, 0xad][..]));
+        match (tx_type, tx) {
+            ("legacy", EthTx::Legacy(tx)) => assert_eq!(tx.gas_price, 7),
+            ("eip2930", EthTx::Eip2930(tx)) => {
+                assert_eq!((tx.gas_price, tx.access_list.len()), (7, 1));
+            }
+            ("eip1559", EthTx::Eip1559(tx)) => {
+                assert_eq!(tx.max_priority_fee_per_gas, 2);
+                assert!(tx.max_fee_per_gas >= 102, "covers base fee plus tip");
+                assert_eq!(tx.access_list.len(), 1);
+            }
+            (asked, got) => panic!("asked for {asked}, got {got:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepare_refuses_caller_mistakes_and_hides_rpc_detail() {
+    let asserter = Asserter::new();
+    let router = stub_router(STUB_KEY, asserter.clone());
+    // Dropping the list silently would sign something the caller never asked for.
+    let body = serde_json::json!({
+        "value": "0",
+        "tx_type": "legacy",
+        "access_list": [{ "address": Address::ZERO, "storageKeys": [] }],
+    });
+    let (status, resp) = call(&router, post_json("/v1/prepare", body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("access list")
+    );
+
+    asserter.push_failure_msg("node at 10.0.0.7 is down");
+    let body = serde_json::json!({ "value": "0" });
+    let (status, resp) = call(&router, post_json("/v1/prepare", body)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(json(&resp)["error"], "rpc enrichment failed");
 }

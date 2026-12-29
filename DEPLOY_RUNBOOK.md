@@ -242,12 +242,15 @@ funds (see `RUN.md`, "Recovery runbook").
 
 ## 8. Upgrading
 
-Upgrade **all three** cosigners together: signing tolerates a mixed fleet for a
-while, but DKG and refresh do not.
+Upgrade **all three** cosigners together. Across the `dkls23` 0.5 → 0.6 boundary
+parties cannot work together: DKG and refresh are refused up front, and signing
+only works while two online cosigners run the same version. Existing shards
+carry over.
 
 1. `sovra down && sovra up` on every host (the Mac's cosigner 2 included). `up`
    pulls the image named by `SOVRA_TAG`, so raise the tag first if you pinned
-   one.
+   one. If it warns that the pull failed, that host is still on the old release:
+   fix the pull and run it again.
 2. On the Mac, `sovra check` — every party must show "reachable (mTLS)".
 3. If the release notes ask for a refresh, run it with all three online:
 
@@ -255,8 +258,9 @@ while, but DKG and refresh do not.
    curl -s -X POST http://127.0.0.1:3000/v1/recover   # public_key must not change
    ```
 
-4. Re-take the sleeping shard's offline backup (§6) — the refresh made the old
-   one useless — then `sovra sleep`.
+4. If you ran the refresh, re-take the sleeping shard's offline backup (§6) and
+   destroy every older shard backup: one old shard cannot sign with the new
+   ones, but two old ones together still control the wallet. Then `sovra sleep`.
 
 **Coming from a release built on `dkls23` 0.5.1 or older, the refresh is
 required.** Those versions had a flaw in the setup phase that let one cosigner
@@ -273,6 +277,7 @@ move the funds (`RUN.md`, "Recovery runbook").
 | TLS hostname/`NotValidForName` errors | Dialed IP missing from the peer leaf's SANs → `MY_TS_IP` wrong in `.env` at csr time → re-enroll that leaf (§2; delete the stale `.csr/.key` pair first) |
 | api container restart-loops | Fewer than two cosigners reachable — expected until the fleet is up; `sovra check` on the Mac names the dead party. If `sovra logs api` instead reports a missing quorum or different keys, follow that message — never wipe a store before every party is online |
 | `dkg` returns `502 mpc protocol failed` or `500 cosigner cross-check failed` | Often `SOVRA_PARTICIPANTS` missing (502) or differing (500) on some host → §5, byte-identical everywhere, `sovra start`. The 500 also means cosigners on different releases → §8. `sovra logs api` has the exact reason |
+| `sign` returns `500 cosigner cross-check failed` | Usually no two online cosigners run the same release → §8. `sovra logs api` names each party's version |
 | Cosigner unhealthy after `sovra start` | Own key not at index `party_id` in the roster — `sovra start` prints the boot self-check error from the logs |
 | `prepare` → `502 rpc enrichment failed` | Unfunded signer (non-zero value), or flaky public RPC → fund the address; set a dedicated `SOVRA_RPC_URL` in the Mac's `.env` |
 | `broadcast` → `202 pending` | Not an error — check the tx hash on Etherscan |

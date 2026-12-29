@@ -29,11 +29,13 @@ P1=$(sovra-cli identity --data-dir /data1)
 P2=$(sovra-cli identity --data-dir /data2)
 printf '%s,%s,%s' "$P0" "$P1" "$P2" > "$CERTS/participants"
 
-# 3. Demo signing policy: Sepolia only, any recipient, 1 ETH cap, no calldata.
+# 3. Demo signing policy: Sepolia only, any recipient, 1 ETH cap,
+#    0.05 ETH fee cap, no calldata.
 cat > "$CONFIG/policy-demo.toml" <<'POLICY'
 allowed_chain_ids = [11155111]
 allowed_recipients = ["*"]
 max_value_wei = "1000000000000000000"
+max_fee_wei = "50000000000000000"
 allow_calldata = false
 POLICY
 

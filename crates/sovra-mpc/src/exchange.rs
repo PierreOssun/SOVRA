@@ -421,4 +421,80 @@ mod tests {
         let err = ex1.recv_round(1, Expect::Broadcasts).await.unwrap_err();
         assert!(matches!(err, MpcError::Transport(msg) if msg.contains("timed out")));
     }
+
+    #[tokio::test]
+    async fn late_round_mail_never_satisfies_the_current_round() {
+        let hub = MemoryHub::new();
+        let ctxs = contexts(2, 100);
+        let (mut r0, mut r1) = (hub.connect(0), hub.connect(1));
+        let mut ex0 = Exchange::new(&mut r0, &ctxs[0], op::SIGN, &[0, 1]);
+        ex0.send_round(1, broadcast_only(b"stale")).await.unwrap();
+
+        let mut ex1 = Exchange::new(&mut r1, &ctxs[1], op::SIGN, &[0, 1]);
+        let err = ex1.recv_round(2, Expect::Broadcasts).await.unwrap_err();
+        assert!(matches!(err, MpcError::Transport(msg) if msg.contains("timed out")));
+    }
+
+    /// A plaintext message where a sealed one is due means a secret crossed
+    /// the hub in the clear, and the reverse hides a value peers must compare.
+    #[tokio::test]
+    async fn a_message_of_the_wrong_kind_is_not_accepted() {
+        let p2p_only = RoundOutbox {
+            broadcast: None,
+            p2p: BTreeMap::from([(1, b"x".to_vec())]),
+        };
+        for (sent, expected) in [
+            (broadcast_only(b"x"), Expect::P2p),
+            (p2p_only, Expect::Broadcasts),
+        ] {
+            let hub = MemoryHub::new();
+            let ctxs = contexts(2, 100);
+            let (mut r0, mut r1) = (hub.connect(0), hub.connect(1));
+            let mut ex0 = Exchange::new(&mut r0, &ctxs[0], op::DKG, &[0, 1]);
+            ex0.send_round(1, sent).await.unwrap();
+
+            let mut ex1 = Exchange::new(&mut r1, &ctxs[1], op::DKG, &[0, 1]);
+            let err = ex1.recv_round(1, expected).await.unwrap_err();
+            assert!(matches!(err, MpcError::Transport(msg) if msg.contains("timed out")));
+        }
+    }
+
+    /// Validly signed by a peer, but for another ceremony.
+    #[tokio::test]
+    async fn mail_for_another_op_or_instance_is_ignored() {
+        let hub = MemoryHub::new();
+        let ctxs = contexts(2, 2_000);
+        let (mut r0, mut r1) = (hub.connect(0), hub.connect(1));
+        let mut ex = Exchange::new(&mut r0, &ctxs[0], op::REFRESH, &[0, 1]);
+        ex.send_round(1, broadcast_only(b"other op")).await.unwrap();
+        let mut other = ctxs[0].clone();
+        other.instance = B256::repeat_byte(0xBB);
+        let mut ex = Exchange::new(&mut r0, &other, op::DKG, &[0, 1]);
+        ex.send_round(1, broadcast_only(b"other run"))
+            .await
+            .unwrap();
+        let mut ex = Exchange::new(&mut r0, &ctxs[0], op::DKG, &[0, 1]);
+        ex.send_round(1, broadcast_only(b"right")).await.unwrap();
+
+        let mut ex1 = Exchange::new(&mut r1, &ctxs[1], op::DKG, &[0, 1]);
+        let inbox = ex1.recv_round(1, Expect::Broadcasts).await.unwrap();
+        assert_eq!(inbox.broadcasts[&0], b"right");
+    }
+
+    #[tokio::test]
+    async fn a_secret_is_never_sent_outside_the_ceremony() {
+        let hub = MemoryHub::new();
+        let ctxs = contexts(3, 100);
+        let mut r0 = hub.connect(0);
+        let mut ex0 = Exchange::new(&mut r0, &ctxs[0], op::SIGN, &[0, 1]);
+        // 2 is in the roster but not this subset, 0 is ourselves, 9 is nobody.
+        for to in [2, 0, 9] {
+            let outbox = RoundOutbox {
+                broadcast: None,
+                p2p: BTreeMap::from([(to, b"secret".to_vec())]),
+            };
+            let err = ex0.send_round(1, outbox).await.unwrap_err();
+            assert!(matches!(err, MpcError::EnvelopeAuth(_)), "to {to}: {err}");
+        }
+    }
 }

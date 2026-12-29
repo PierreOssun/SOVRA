@@ -7,8 +7,9 @@
 //!
 //! t-of-n (M9): DKG goes to all n parties (after a `/roster` consistency
 //! pre-flight); signing goes to a subset of t, selected once by liveness in
-//! config preference order — the cold recovery party sits last, so it is only
-//! drawn in when a preferred cosigner is down. Selection happens BEFORE any
+//! config preference order, among parties on one ceremony version — the cold
+//! recovery party sits last, so it is only drawn in when a preferred cosigner
+//! is down or runs another version. Selection happens BEFORE any
 //! `/sign` POST and is never revisited: failover keyed on outcome would let
 //! this process route around a policy veto, failover keyed on liveness
 //! cannot (a vetoing party is alive, gets selected, and its veto is final).
@@ -210,7 +211,7 @@ impl RemoteBackend {
             if info.ceremony_version != first_info.ceremony_version {
                 return Err(MpcError::PartyMismatch(format!(
                     "cosigner{first_party} runs ceremony version {}, cosigner{party} runs {} \
-                     — upgrade every cosigner to the same release before dkg or refresh",
+                     — upgrade every cosigner to the same release before any ceremony",
                     first_info.ceremony_version, info.ceremony_version
                 )));
             }
@@ -224,29 +225,23 @@ impl RemoteBackend {
         Ok(())
     }
 
-    /// Probe `GET /signer` on all n concurrently and take the first
-    /// `threshold` ready parties in config preference order. Readiness (alive
-    /// AND provisioned) is the ONLY selection input — outcomes never are.
+    /// Probe `GET /signer` and `GET /roster` on all n concurrently and take
+    /// the first `threshold` ready parties, in config preference order, that
+    /// run one ceremony version. Readiness (alive AND provisioned) and version
+    /// are the ONLY selection inputs — outcomes never are.
     async fn select_signers(&self) -> Result<Vec<(u8, Url)>, MpcError> {
         let probes = self.cosigners.iter().map(|(party, url)| async move {
-            let ready = match url.join("signer") {
-                Ok(u) => self
-                    .http
-                    .get(u)
-                    .timeout(READY_PROBE_TIMEOUT)
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
-            (*party, url.clone(), ready)
+            let (signer, roster) =
+                futures_util::future::join(self.probe(url, "signer"), self.probe(url, "roster"))
+                    .await;
+            signer?;
+            let info = roster?.json::<RosterInfo>().await.ok()?;
+            Some((*party, url.clone(), info.ceremony_version))
         });
-        let results = futures_util::future::join_all(probes).await;
-        let ready: Vec<(u8, Url)> = results
+        let ready: Vec<(u8, Url, u8)> = futures_util::future::join_all(probes)
+            .await
             .into_iter()
-            .filter(|(_, _, ready)| *ready)
-            .map(|(party, url, _)| (party, url))
+            .flatten()
             .collect();
         if ready.len() < self.threshold {
             return Err(MpcError::Transport(format!(
@@ -256,7 +251,37 @@ impl RemoteBackend {
                 self.threshold
             )));
         }
-        Ok(ready.into_iter().take(self.threshold).collect())
+        let versions: Vec<(u8, u8)> = ready.iter().map(|(p, _, v)| (*p, *v)).collect();
+        let Some(version) = common_version(&versions, self.threshold) else {
+            return Err(MpcError::PartyMismatch(format!(
+                "no {} ready cosigners run the same ceremony version ({}) \
+                 — upgrade every cosigner to the same release",
+                self.threshold,
+                describe_versions(&versions)
+            )));
+        };
+        if versions.iter().any(|(_, v)| *v != version) {
+            // Said on every sign: otherwise a forgotten party is only noticed
+            // once it is needed as the spare.
+            tracing::warn!(
+                using = version,
+                versions = %describe_versions(&versions),
+                "cosigners run different ceremony versions; upgrade every cosigner to the same release"
+            );
+        }
+        Ok(ready
+            .into_iter()
+            .filter(|(_, _, v)| *v == version)
+            .map(|(party, url, _)| (party, url))
+            .take(self.threshold)
+            .collect())
+    }
+
+    /// One bounded readiness GET; `None` unless it answered with a success.
+    async fn probe(&self, base: &Url, path: &str) -> Option<reqwest::Response> {
+        let request = self.http.get(base.join(path).ok()?);
+        let response = request.timeout(READY_PROBE_TIMEOUT).send().await.ok()?;
+        response.status().is_success().then_some(response)
     }
 
     /// One authenticated GET with the standard per-party error framing —
@@ -351,6 +376,24 @@ impl RemoteBackend {
             .await
             .map_err(|e| MpcError::Transport(format!("cosigner{party} {path}: bad response: {e}")))
     }
+}
+
+/// The ceremony version to sign with: the first in preference order that at
+/// least `threshold` ready parties run. Takes `(party, version)` pairs.
+fn common_version(ready: &[(u8, u8)], threshold: usize) -> Option<u8> {
+    let running = |version| ready.iter().filter(|(_, v)| *v == version).count();
+    ready
+        .iter()
+        .map(|(_, v)| *v)
+        .find(|v| running(*v) >= threshold)
+}
+
+fn describe_versions(ready: &[(u8, u8)]) -> String {
+    ready
+        .iter()
+        .map(|(party, version)| format!("cosigner{party}: {version}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Merge the per-party outcomes of one broadcast into a single result.

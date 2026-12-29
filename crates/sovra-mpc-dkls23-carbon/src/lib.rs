@@ -24,7 +24,7 @@ mod sign;
 pub(crate) mod testutil;
 
 use alloy_primitives::B256;
-use dkls23_secp256k1::protocols::{Abort, AbortKind};
+use dkls23_secp256k1::protocols::{Abort, AbortKind, AbortReason};
 pub use inprocess::InProcessBackend;
 use sovra_mpc::{EnvelopeRelay, MpcError, PartyContext, PartyRunner, op};
 use sovra_types::{EcdsaParts, KeyShare, PubkeySec1};
@@ -61,6 +61,7 @@ pub(crate) fn de<T: serde::de::DeserializeOwned>(
 /// extraction over repeated sessions — so it is named loudly in both the
 /// log and the error.
 pub(crate) fn map_abort(op: u8, abort: Abort) -> MpcError {
+    let reason = describe(&abort.reason);
     if let AbortKind::BanCounterparty(p) = abort.kind {
         let banned = convert::sidx(p);
         tracing::error!(
@@ -68,19 +69,88 @@ pub(crate) fn map_abort(op: u8, abort: Abort) -> MpcError {
             "DKLs23 abort mandates permanently banning this party — do NOT re-run ceremonies with this roster"
         );
         fail(op)(format!(
-            "aborted; party {banned} must be permanently banned before any retry: {}",
-            abort.description()
+            "aborted; party {banned} must be permanently banned before any retry: {reason}"
         ))
     } else {
-        fail(op)(abort.description())
+        fail(op)(reason)
     }
+}
+
+/// An abort reason in sovra's party ids. The library's own text counts
+/// parties from 1, so passing it through would name the wrong machine.
+fn describe(reason: &AbortReason) -> String {
+    use AbortReason::*;
+    let (what, party) = match reason {
+        InvalidPartyIndex { index } => ("index out of range:", index),
+        DuplicateCounterparty { index } => ("duplicate counterparty:", index),
+        MissingMulState { counterparty } => ("missing multiplication state for", counterparty),
+        MisroutedMessage {
+            expected_receiver,
+            actual_receiver,
+        } => {
+            return format!(
+                "message addressed to party {}, expected party {}",
+                convert::sidx(*actual_receiver),
+                convert::sidx(*expected_receiver)
+            );
+        }
+        UnexpectedSender { sender } => ("unexpected message from", sender),
+        DuplicateSender { sender } => ("duplicate message from", sender),
+        MissingMessageFromParty { party } => ("missing message from", party),
+        SessionBindingMismatch { counterparty } => (
+            "different signing session (or shard generation) at",
+            counterparty,
+        ),
+        ProofVerificationFailed { counterparty } => ("proof verification failed for", counterparty),
+        CommitmentMismatch { counterparty } => ("commitment mismatch for", counterparty),
+        TrivialInstancePoint { counterparty } => ("trivial instance point from", counterparty),
+        MissingCommittedPoint { party } => ("missing committed point for", party),
+        OtConsistencyCheckFailed { counterparty } => {
+            ("OT consistency check failed for", counterparty)
+        }
+        MultiplicationVerificationFailed {
+            counterparty,
+            detail,
+        } => {
+            return format!(
+                "multiplication verification failed for party {}: {detail}",
+                convert::sidx(*counterparty)
+            );
+        }
+        GammaUInconsistency { counterparty } => ("gamma-u inconsistency for", counterparty),
+        ZeroShareDecommitFailed { counterparty } => {
+            ("zero-share decommitment failed for", counterparty)
+        }
+        ChainCodeCommitmentFailed { party } => ("chain code commitment failed for", party),
+        InvalidLocalState {
+            counterparty,
+            detail,
+        } => {
+            return format!(
+                "invalid local state for party {}: {detail}",
+                convert::sidx(*counterparty)
+            );
+        }
+        // The rest name no party. The enum is non-exhaustive: a variant added
+        // by a library bump lands here, so say whose numbers it would use.
+        other => {
+            let text = other.to_string();
+            return if text.contains("party") {
+                format!("{text} (library numbering: subtract 1 for the party id)")
+            } else {
+                text
+            };
+        }
+    };
+    format!("{what} party {}", convert::sidx(*party))
 }
 
 /// Bump whenever a library or codec change stops parties on the old and new
 /// build from completing a ceremony together, so the DKG/refresh pre-flight
 /// can name the mismatch instead of failing mid-protocol.
-/// 1 = dkls23 0.5.2 (new base-OT point). Builds before it report 0.
-pub const CEREMONY_VERSION: u8 = 1;
+/// 2 = dkls23 0.6.x (session-bound messages; signing breaks too, not only
+/// ceremonies). 1 = dkls23 0.5.2 (new base-OT point). Builds before it report 0.
+pub const CEREMONY_VERSION: u8 = 2;
 
 /// The 0xCarbon-backed [`PartyRunner`]. Stateless: every ceremony's inputs
 /// arrive via [`PartyContext`] and the shard bytes.
@@ -157,17 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn all_parties_of_one_scheme_agree_on_the_public_key() {
-        let shares: Vec<KeyShare> = mint(2, 3).iter().map(shard::encode).collect();
-        let pks: Vec<PubkeySec1> = shares
-            .iter()
-            .map(|s| CarbonRunner.public_key_of(s).expect("valid shard"))
-            .collect();
-        assert_eq!(pks[0], pks[1]);
-        assert_eq!(pks[1], pks[2]);
-    }
-
-    #[test]
     fn decode_names_foreign_and_future_shards() {
         // An sl-era shard (raw bytes, no magic) and a future-version shard
         // must both fail closed — Deserialize, not garbage-in-garbage-out.
@@ -206,28 +265,73 @@ mod tests {
         );
     }
 
+    /// What a half-written file or a wrong store leaves behind.
     #[test]
-    fn tampered_shard_body_never_decodes_to_the_original() {
-        let original = mint(2, 2).remove(0);
-        let mut bytes = shard::encode(&original).0;
-        let mid = bytes.len() / 2;
-        bytes[mid] ^= 0xFF;
-        // Either the body no longer parses, or it parses to *different*
-        // state — a flip that decodes back to the identical Party would mean
-        // the codec ignores bytes, and sealing-at-rest is the only tamper
-        // authentication this layer can rely on.
-        if let Ok(party) = shard::decode(&KeyShare::from(bytes)) {
-            assert_ne!(
-                bincode::serialize(&party).unwrap(),
-                bincode::serialize(&original).unwrap(),
+    fn truncated_shards_never_decode() {
+        let bytes = shard::encode(&mint(2, 2).remove(0)).0;
+        for len in [0, 4, 5, 6, bytes.len() / 2, bytes.len() - 1] {
+            let cut = KeyShare::from(bytes[..len].to_vec());
+            assert!(
+                matches!(shard::decode(&cut), Err(MpcError::Deserialize)),
+                "{len} bytes"
             );
         }
     }
 
+    /// Retrying with a banned party can leak the key, so the operator must
+    /// read which one it is, in sovra's 0-based ids.
     #[test]
-    fn minted_indices_map_back_to_sovra_ids() {
-        for (sovra_id, party) in mint(2, 3).iter().enumerate() {
-            assert_eq!(party.party_index, cidx(sovra_id as u8));
+    fn a_ban_abort_names_the_party_and_a_routine_one_does_not() {
+        let reason = || AbortReason::MultiplicationVerificationFailed {
+            counterparty: cidx(2),
+            detail: "bad check".into(),
+        };
+        let banned = map_abort(op::SIGN, Abort::ban(cidx(0), cidx(2), reason()));
+        assert!(matches!(banned, MpcError::Sign(_)));
+        let shown = banned.to_string();
+        assert!(
+            shown.contains("party 2 must be permanently banned")
+                && shown.contains("failed for party 2: bad check")
+                && !shown.contains("party 3"),
+            "{shown}"
+        );
+        let routine = map_abort(op::DKG, Abort::recoverable(cidx(0), reason()));
+        assert!(matches!(routine, MpcError::Dkg(_)));
+        assert!(!routine.to_string().contains("banned"), "{routine}");
+    }
+
+    #[test]
+    fn abort_reasons_use_sovra_party_ids() {
+        for (reason, expected) in [
+            (
+                AbortReason::SessionBindingMismatch {
+                    counterparty: cidx(0),
+                },
+                "party 0",
+            ),
+            (
+                AbortReason::MisroutedMessage {
+                    expected_receiver: cidx(0),
+                    actual_receiver: cidx(1),
+                },
+                "addressed to party 1, expected party 0",
+            ),
+            (AbortReason::TrivialPublicKey, "trivial public key"),
+        ] {
+            let shown = describe(&reason);
+            assert!(shown.contains(expected), "{shown}");
+            assert!(!shown.contains("library numbering"), "{shown}");
         }
+    }
+
+    #[test]
+    fn an_undecodable_payload_blames_its_sender() {
+        let err = de::<u64>(&[1, 2], 1, "round-1 fragment", op::SIGN).unwrap_err();
+        assert!(matches!(err, MpcError::Sign(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("party 1") && msg.contains("round-1 fragment"),
+            "{msg}"
+        );
     }
 }

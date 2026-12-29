@@ -198,3 +198,41 @@ async fn serve_env(hub: EnvelopeHub, mut socket: WebSocket) {
     // This party's ceremony participation is over; its mailbox goes with it.
     hub.remove(key);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_roundtrips_and_rejects_every_other_length() {
+        let join = Join {
+            instance: B256::repeat_byte(7),
+            party_id: 2,
+        };
+        let frame = join.encode();
+        assert_eq!(Join::decode(&frame), Some(join));
+        for len in 0..frame.len() {
+            assert_eq!(Join::decode(&frame[..len]), None, "{len} bytes");
+        }
+        let mut long = frame.clone();
+        long.push(0);
+        assert_eq!(Join::decode(&long), None);
+        let mut other_domain = frame;
+        other_domain[0] ^= 1;
+        assert_eq!(Join::decode(&other_domain), None);
+    }
+
+    /// The sweep must never drop a mailbox whose owner is connected, however
+    /// old it is: a slow ceremony would lose its mail.
+    #[test]
+    fn sweep_spares_claimed_mailboxes() {
+        let hub = EnvelopeHub::new(Duration::ZERO);
+        let (claimed, unclaimed) = ((B256::ZERO, 0), (B256::ZERO, 1));
+        let mut rx = hub.claim(claimed).expect("first claim");
+        hub.deliver(unclaimed, vec![1]);
+        hub.deliver(claimed, vec![2]);
+        assert_eq!(rx.try_recv().unwrap(), vec![2]);
+        assert!(hub.claim(claimed).is_none(), "second claim is refused");
+        assert!(!hub.mailboxes.lock().unwrap().contains_key(&unclaimed));
+    }
+}

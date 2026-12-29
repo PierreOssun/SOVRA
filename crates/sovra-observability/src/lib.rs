@@ -80,3 +80,38 @@ pub fn init_tracing(config: TracingConfig) -> TracingGuard {
 
     TracingGuard { _inner: guard }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error, fmt};
+
+    use super::error_chain;
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl fmt::Display for Layer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Layer {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn error_chain_adds_hidden_causes_without_repeating_shown_ones() {
+        let root = || Some(Box::new(Layer("no such file", None)));
+        let hidden = Layer("builder error", Some(Box::new(Layer("bad cert", root()))));
+        assert_eq!(
+            error_chain(&hidden),
+            "builder error: bad cert: no such file"
+        );
+        let embedded = Layer("policy.toml: no such file", root());
+        assert_eq!(error_chain(&embedded), "policy.toml: no such file");
+        assert_eq!(error_chain(&Layer("alone", None)), "alone");
+    }
+}

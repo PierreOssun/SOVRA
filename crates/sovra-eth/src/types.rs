@@ -64,6 +64,12 @@ impl EthTx {
         self.as_tx().gas_limit()
     }
 
+    /// The most this tx can cost in fees: gas limit × maximum gas price
+    /// (`gas_price` for legacy and 2930). u64 × u128 cannot overflow a U256.
+    pub fn max_fee(&self) -> U256 {
+        U256::from(self.gas_limit()) * U256::from(self.as_tx().max_fee_per_gas())
+    }
+
     /// `None` means contract creation.
     pub fn to(&self) -> Option<Address> {
         self.as_tx().kind().to().copied()

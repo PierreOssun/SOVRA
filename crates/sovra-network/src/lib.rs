@@ -31,6 +31,8 @@ pub struct EthTxView<'a> {
     /// `None` means contract creation.
     pub to: Option<Address>,
     pub value: U256,
+    /// The most this tx can burn in fees: gas limit × maximum gas price.
+    pub max_fee: U256,
     pub data: &'a [u8],
 }
 

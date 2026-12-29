@@ -20,12 +20,30 @@ mod certs;
 mod identity;
 mod types;
 
-use std::process::ExitCode;
+use std::{net::IpAddr, process::ExitCode};
 
 use clap::Parser;
 use reqwest::Client;
 use serde_json::{Value, json};
 use types::*;
+
+/// The API is plaintext because it stays on loopback, but reqwest would send
+/// even those requests through a configured `HTTP_PROXY`. A remote API may
+/// legitimately sit behind one, so only loopback opts out.
+fn client_for(base: &str) -> reqwest::Result<Client> {
+    let loopback = reqwest::Url::parse(base).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
+            host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
+        })
+    });
+    let builder = Client::builder();
+    if loopback {
+        builder.no_proxy().build()
+    } else {
+        builder.build()
+    }
+}
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -45,7 +63,14 @@ async fn main() -> std::process::ExitCode {
     // all four are POST, so Method can drop out entirely
 
     let base = cli.api_url.trim_end_matches('/');
-    let mut req = Client::new().post(format!("{base}{path}"));
+    let client = match client_for(base) {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("could not set up the HTTP client: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut req = client.post(format!("{base}{path}"));
     if let Some(body) = &body {
         req = req.json(body);
     }

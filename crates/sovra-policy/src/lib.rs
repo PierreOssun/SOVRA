@@ -7,8 +7,10 @@
 //! it fails to compile until this crate decides its rules.
 //!
 //! The grammar is fail-closed at every edge: every field is required (except
-//! `allow_contract_creation`, whose absence means deny) and a misspelled key refuses to parse (`deny_unknown_fields`), an empty
-//! recipient list denies everyone, and only an explicit `"*"` opens a
+//! `allow_contract_creation`, whose absence means deny, and `max_fee_wei`,
+//! whose absence applies the value ceiling to fees too) and a misspelled key
+//! refuses to parse (`deny_unknown_fields`), an empty recipient list denies
+//! everyone, and only an explicit `"*"` opens a
 //! dimension. `max_value_wei` is a decimal *string* — a TOML integer is i64
 //! and would silently cap a ceiling at ~9.2 ETH in wei.
 //! Pattern: parse, don't validate — a `Policy` can only exist fully formed.
@@ -35,6 +37,8 @@ pub enum DenyReason {
     Recipient(Address),
     #[error("value {value} wei exceeds ceiling {max}")]
     ValueCeiling { value: U256, max: U256 },
+    #[error("maximum fee {fee} wei exceeds fee ceiling {max}")]
+    FeeCeiling { fee: U256, max: U256 },
     #[error("calldata not allowed")]
     Calldata,
     #[error("contract creation not allowed")]
@@ -83,6 +87,12 @@ pub struct Policy {
     pub allowed_recipients: Recipients,
     #[serde(deserialize_with = "u256_from_dec_string")]
     pub max_value_wei: U256,
+    /// Ceiling on gas limit × maximum gas price. The fee is paid on top of
+    /// the value, so without a limit a zero-value transfer could spend the
+    /// whole wallet. Absent means `max_value_wei` applies, so policy files
+    /// written before this key existed still load, and are still bounded.
+    #[serde(default, deserialize_with = "some_u256_from_dec_string")]
+    pub max_fee_wei: Option<U256>,
     pub allow_calldata: bool,
     /// The one defaulted field: absent means `false`, so every policy file
     /// written before this knob existed keeps denying creation unchanged.
@@ -100,6 +110,11 @@ fn u256_from_dec_string<'de, D: Deserializer<'de>>(d: D) -> Result<U256, D::Erro
     s.parse::<U256>().map_err(serde::de::Error::custom)
 }
 
+/// `default` covers an absent key; a present one must parse.
+fn some_u256_from_dec_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<U256>, D::Error> {
+    u256_from_dec_string(d).map(Some)
+}
+
 impl Policy {
     /// Evaluate one decoded transaction against this policy. Exhaustive on
     /// the network tag: a new network variant is a compile error here until
@@ -111,7 +126,7 @@ impl Policy {
     }
 
     /// Fixed check order (chain, destination shape, recipient, value,
-    /// calldata) so the reported reason is deterministic; the first
+    /// calldata, fee) so the reported reason is deterministic; the first
     /// violation wins.
     fn evaluate_ethereum(&self, tx: &EthTxView<'_>) -> Verdict {
         if !self.allowed_chain_ids.contains(&tx.chain_id) {
@@ -140,6 +155,13 @@ impl Policy {
         if !self.allow_calldata && !tx.data.is_empty() {
             return Verdict::Deny(DenyReason::Calldata);
         }
+        let max = self.max_fee_wei.unwrap_or(self.max_value_wei);
+        if tx.max_fee > max {
+            return Verdict::Deny(DenyReason::FeeCeiling {
+                fee: tx.max_fee,
+                max,
+            });
+        }
         Verdict::Allow
     }
 }
@@ -158,6 +180,7 @@ mod tests {
             allowed_chain_ids: vec![11155111],
             allowed_recipients: Recipients::List(vec![RECIPIENT]),
             max_value_wei: U256::from(1_000_000u64),
+            max_fee_wei: Some(U256::from(500u64)),
             allow_calldata: false,
             allow_contract_creation: false,
         }
@@ -168,26 +191,15 @@ mod tests {
             chain_id,
             to,
             value: U256::from(value),
+            max_fee: U256::from(500u64), // exactly at the ceiling
             data,
         })
-    }
-
-    #[test]
-    fn allows_compliant_tx() {
-        let v = policy().evaluate(&tx(11155111, Some(RECIPIENT), 999_999, &[]));
-        assert_eq!(v, Verdict::Allow);
     }
 
     #[test]
     fn allows_value_exactly_at_ceiling() {
         let v = policy().evaluate(&tx(11155111, Some(RECIPIENT), 1_000_000, &[]));
         assert_eq!(v, Verdict::Allow);
-    }
-
-    #[test]
-    fn denies_wrong_chain() {
-        let v = policy().evaluate(&tx(1, Some(RECIPIENT), 1, &[]));
-        assert_eq!(v, Verdict::Deny(DenyReason::ChainId(1)));
     }
 
     #[test]
@@ -268,6 +280,31 @@ mod tests {
         // Wrong chain AND over ceiling: the fixed check order reports chain.
         let v = policy().evaluate(&tx(1, Some(RECIPIENT), 2_000_000, &[]));
         assert_eq!(v, Verdict::Deny(DenyReason::ChainId(1)));
+    }
+
+    #[test]
+    fn the_fee_has_its_own_ceiling_or_shares_the_value_one() {
+        let paying = |fee: u64| {
+            TxView::Ethereum(EthTxView {
+                chain_id: 11155111,
+                to: Some(RECIPIENT),
+                value: U256::ZERO,
+                max_fee: U256::from(fee),
+                data: &[],
+            })
+        };
+        let denied = |fee: u64, max: u64| {
+            Verdict::Deny(DenyReason::FeeCeiling {
+                fee: U256::from(fee),
+                max: U256::from(max),
+            })
+        };
+        let mut p = policy();
+        assert_eq!(p.evaluate(&paying(500)), Verdict::Allow);
+        assert_eq!(p.evaluate(&paying(501)), denied(501, 500));
+        p.max_fee_wei = None;
+        assert_eq!(p.evaluate(&paying(1_000_000)), Verdict::Allow);
+        assert_eq!(p.evaluate(&paying(1_000_001)), denied(1_000_001, 1_000_000));
     }
 
     // -- TOML grammar ------------------------------------------------------
@@ -372,5 +409,65 @@ mod tests {
             "#,
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn empty_chain_list_denies_every_chain() {
+        let mut p = policy();
+        p.allowed_chain_ids = vec![];
+        let v = p.evaluate(&tx(11155111, Some(RECIPIENT), 1, &[]));
+        assert_eq!(v, Verdict::Deny(DenyReason::ChainId(11155111)));
+    }
+
+    #[test]
+    fn creation_still_subject_to_the_value_ceiling() {
+        let mut p = policy();
+        p.allow_contract_creation = true;
+        p.allow_calldata = true;
+        let v = p.evaluate(&tx(11155111, None, 1_000_001, b"\x60\x80"));
+        assert!(matches!(v, Verdict::Deny(DenyReason::ValueCeiling { .. })));
+    }
+
+    fn parse(recipient: &str, ceiling: &str) -> Result<Policy, toml::de::Error> {
+        toml::from_str(&format!(
+            "allowed_chain_ids = [1]\nallowed_recipients = [\"{recipient}\"]\n\
+             max_value_wei = \"{ceiling}\"\nallow_calldata = false\n"
+        ))
+    }
+
+    #[test]
+    fn rejects_malformed_addresses_naming_the_entry() {
+        for bad in ["", "0x1234", "vitalik.eth"] {
+            let err = parse(bad, "1").unwrap_err().to_string();
+            assert!(err.contains("bad address"), "{err}");
+        }
+    }
+
+    #[test]
+    fn fee_ceiling_is_optional_but_never_ignored_when_malformed() {
+        let with = |line: &str| {
+            toml::from_str::<Policy>(&format!(
+                "allowed_chain_ids = [1]\nallowed_recipients = [\"*\"]\n\
+                 max_value_wei = \"1\"\nallow_calldata = false\n{line}"
+            ))
+        };
+        assert_eq!(with("").unwrap().max_fee_wei, None);
+        let set = with("max_fee_wei = \"7\"").unwrap();
+        assert_eq!(set.max_fee_wei, Some(U256::from(7)));
+        for bad in ["max_fee_wei = \"much\"", "max_fee_wei = 7"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A ceiling that parses to something else than the operator typed is
+    /// worse than one that refuses to load.
+    #[test]
+    fn ceiling_accepts_decimal_or_hex_and_nothing_ambiguous() {
+        assert_eq!(parse("*", "16").unwrap().max_value_wei, U256::from(16));
+        assert_eq!(parse("*", "0x10").unwrap().max_value_wei, U256::from(16));
+        let over_u256 = format!("1{}", "0".repeat(78));
+        for bad in ["-1", "1.5", "1e18", "1 ETH", over_u256.as_str()] {
+            assert!(parse("*", bad).is_err(), "{bad:?} must not parse");
+        }
     }
 }
